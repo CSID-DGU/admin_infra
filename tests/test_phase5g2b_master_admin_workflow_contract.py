@@ -355,13 +355,16 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             with self.subTest(denied=denied):
                 self.assertIn(denied, self.source)
 
-    def test_restore_requires_fresh_release_storageclass_pvs_and_pvcs(self):
+    def test_restore_requires_fresh_release_pvs_pvcs_and_exact_retained_storageclass(self):
         restore = self.source.rsplit("            restore)", 1)[1].split("            shadow)", 1)[0]
         gate = self.source.split("require_fresh_restore_storage()", 1)[1].split(
             "assert_namespace_not_exposed()", 1
         )[0]
         self.assertNotIn("helm list --all", gate)
-        self.assertIn("helm list \\", gate)
+        self.assertNotRegex(gate, r"(?m)^\s*helm list(?:\s|\\|$)")
+        self.assertIn('helm status "$MASTER_RELEASE" --namespace "$MASTER_NAMESPACE" -o json', gate)
+        self.assertIn("grep -Fxq 'Error: release: not found'", gate)
+        self.assertIn('-l "owner=helm,name=${MASTER_RELEASE}"', gate)
         for forbidden_status_flag in (
             "--deployed",
             "--failed",
@@ -373,7 +376,6 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             with self.subTest(forbidden_status_flag=forbidden_status_flag):
                 self.assertNotIn(forbidden_status_flag, gate)
         self.assertIn('--namespace "$MASTER_NAMESPACE"', gate)
-        self.assertIn('--filter "^${MASTER_RELEASE}$"', gate)
         for name in (
             "master-admin-mysql",
             "master-admin-redis",
@@ -385,10 +387,68 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         ):
             self.assertIn(name, gate)
         self.assertIn("--ignore-not-found -o name", gate)
+        self.assertIn('if ! retained_pvcs="$(kubectl', gate)
+        self.assertIn('if ! retained_pvs="$(kubectl', gate)
+        self.assertIn('test -z "$retained_pvcs"', gate)
+        self.assertIn('test -z "$retained_pvs"', gate)
+        self.assertNotIn('test -z "$(kubectl', gate)
+        self.assertIn('kubectl get storageclass provi-master-admin-local -o json', gate)
+        self.assertIn('meta.helm.sh/release-name', gate)
+        self.assertIn('meta.helm.sh/release-namespace', gate)
+        self.assertIn('.metadata.uid | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")', gate)
+        self.assertIn('.metadata.resourceVersion | test("^[0-9]+$")', gate)
+        self.assertIn('storageclass.kubernetes.io/is-default-class', gate)
+        self.assertIn('storageclass.beta.kubernetes.io/is-default-class', gate)
+        self.assertIn('.provisioner == "kubernetes.io/no-provisioner"', gate)
+        self.assertIn('.reclaimPolicy == "Retain"', gate)
+        self.assertIn('.volumeBindingMode == "WaitForFirstConsumer"', gate)
+        self.assertIn('RETAINED_STORAGECLASS_ATTESTATION', self.source)
+        self.assertIn('/var/lib/provi-phase8a-attestations/attempt4-retained-storageclass.attestation', self.source)
+        self.assertIn('root:root:555', gate)
+        self.assertIn('root:root:444:1', gate)
+        self.assertIn('source_restore_run_id', gate)
+        self.assertIn('source_failed_marker_sha256', gate)
+        self.assertIn('recovery_marker_sha256', gate)
+        self.assertIn('[[ "$recovery_marker_sha256" =~ ^[0-9a-f]{64}$ ]]', gate)
+        self.assertIn('test "$(wc -l < "$attestation")" = "11"', gate)
+        self.assertIn('storageclass_uid', gate)
+        self.assertIn('storageclass_resource_version', gate)
+        self.assertIn('storageclass_canonical_sha256', gate)
+        self.assertIn('[[ "$storageclass_uid" =~ ^[0-9a-f]{8}-', gate)
+        self.assertIn('[[ "$storageclass_resource_version" =~ ^[0-9]+$ ]]', gate)
+        self.assertIn('[[ "$storageclass_canonical_sha256" =~ ^[0-9a-f]{64}$ ]]', gate)
+        self.assertNotIn('v~/^[0-9a-f]{8}', gate)
+        self.assertNotIn('v~/^[0-9a-f]{64}', gate)
+        self.assertIn("jq -S -c '.'", gate)
+        self.assertIn('test "$live_canonical_sha256" = "$storageclass_canonical_sha256"', gate)
+        self.assertIn('kubectl get pvc -A -o json', gate)
+        self.assertIn('kubectl get pv -o json', gate)
+        self.assertIn('if ! retained_pvc_refs="$(kubectl get pvc -A -o json | jq -er', gate)
+        self.assertIn('if ! retained_pv_refs="$(kubectl get pv -o json | jq -er', gate)
+        self.assertIn('test "$retained_pvc_refs" = "0"', gate)
+        self.assertIn('test "$retained_pv_refs" = "0"', gate)
+        self.assertIn('test "$helm_secret_count" = "0"', gate)
+        self.assertIn('test "$helm_configmap_count" = "0"', gate)
+        self.assertIn('sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps -a -o json', gate)
+        self.assertIn('sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock pods -o json', gate)
+        self.assertIn('api-resources --verbs=list --namespaced=true -o name', gate)
+        self.assertIn('A listable API hostPath overlaps the Master Admin storage root', gate)
+        self.assertNotIn('test "$(helm', gate)
+        storageclass_gate = gate.split(
+            "kubectl get storageclass provi-master-admin-local", 1
+        )[1].split("jq -e", 1)[0]
+        self.assertNotIn("--ignore-not-found", storageclass_gate)
+        self.assertNotIn("--take-ownership", restore)
         self.assertLess(
             restore.index("require_fresh_restore_storage"),
             restore.index('helm upgrade --install "$MASTER_RELEASE"'),
         )
+
+    def test_absence_queries_do_not_hide_kubectl_failures(self):
+        self.assertNotIn('test -z "$(kubectl', self.source)
+        self.assertIn('if ! resource_objects="$(kubectl -n "$MASTER_NAMESPACE"', self.source)
+        self.assertIn('if ! resource_objects="$(kubectl -n "$MONITORING_NAMESPACE"', self.source)
+        self.assertIn('if ! restore_ingresses="$(kubectl -n "$MASTER_NAMESPACE"', self.source)
 
     def test_restore_is_initial_only_writable_datastore_with_no_apps(self):
         restore = self.source.rsplit("            restore)", 1)[1].split("            shadow)", 1)[0]

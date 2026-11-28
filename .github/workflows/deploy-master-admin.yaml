@@ -62,6 +62,7 @@ env:
   FARM_READONLY_CIDR: 192.168.2.198/32
   FARM_API_PORT: "6443"
   FARM_CONFIG_SERVER_PORT: "30482"
+  RETAINED_STORAGECLASS_ATTESTATION: /var/lib/provi-phase8a-attestations/attempt4-retained-storageclass.attestation
   REVIEWED_PROPOSED_SHA: cd0cecf6786a531c0f3c6227d298ba31e1455641
   REVIEWED_FRONTEND_SHA: bb1c5f80c9313619d7897c3a25a96032d2b2f6e4
   REVIEWED_BACKEND_SHA: d9be83b8fe699ba034fa5b3d5f50ce945d61c980
@@ -347,7 +348,7 @@ jobs:
           test "$(kubectl get nodes -o json | jq '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length')" = "1"
           test "$(kubectl get nodes -o json | jq '.items | length')" = "1"
           test "$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')" = "provi-master"
-          for command in awk bash cmp diff find git helm jq kubectl mkdir mktemp sha256sum sort; do
+          for command in awk bash cmp diff find git helm jq kubectl mkdir mktemp sha256sum sort stat wc; do
             command -v "$command" >/dev/null
           done
 
@@ -641,23 +642,265 @@ jobs:
           }
 
           require_fresh_restore_storage() {
-            # Helm 4 lists every release status by default. Do not add the removed
-            # --all flag or status filters: combined status filters can omit releases.
-            test "$(helm list \
-              --namespace "$MASTER_NAMESPACE" --filter "^${MASTER_RELEASE}$" \
-              -o json | jq 'length')" = "0"
-            test -z "$(kubectl -n "$MASTER_NAMESPACE" get pvc \
+            local retained_storageclass retained_pvcs retained_pvs retained_pvc_refs retained_pv_refs
+            local attestation recovery_marker_sha256 storageclass_uid storageclass_resource_version storageclass_canonical_sha256 live_canonical_sha256
+            local all_pvs path_sources source pv_name path canonical_path canonical_storage_root encoded decoded
+            local helm_status_out helm_status_err helm_secret_count helm_configmap_count
+            local hostpath_sources scope owner workload_count cri_container_count cri_sandbox_count
+            local api_resources resource resource_objects generic_hostpaths
+
+            # helm list is paginated and therefore cannot authoritatively prove
+            # absence. Accept only the reviewed exact helm status not-found
+            # result, then cross-check both supported Helm storage backends.
+            test "$(kubectl get --raw=/readyz)" = "ok"
+            helm_status_out="$RUNNER_TEMP/master-admin-helm-status.out"
+            helm_status_err="$RUNNER_TEMP/master-admin-helm-status.err"
+            if helm status "$MASTER_RELEASE" --namespace "$MASTER_NAMESPACE" -o json \
+                >"$helm_status_out" 2>"$helm_status_err"; then
+              echo "RESTORE Helm release already exists" >&2
+              return 1
+            fi
+            test ! -s "$helm_status_out"
+            test "$(wc -l < "$helm_status_err")" = "1"
+            grep -Fxq 'Error: release: not found' "$helm_status_err"
+            helm_secret_count="$(kubectl -n "$MASTER_NAMESPACE" get secret \
+              -l "owner=helm,name=${MASTER_RELEASE}" -o json | jq -er '.items|length')"
+            helm_configmap_count="$(kubectl -n "$MASTER_NAMESPACE" get configmap \
+              -l "owner=helm,name=${MASTER_RELEASE}" -o json | jq -er '.items|length')"
+            test "$helm_secret_count" = "0"
+            test "$helm_configmap_count" = "0"
+            workload_count="$(kubectl -n "$MASTER_NAMESPACE" get \
+              pods,deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch \
+              --ignore-not-found -o json | jq -er '.items|length')"
+            test "$workload_count" = "0"
+            cri_container_count="$(sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps -a -o json \
+              | jq -er --arg namespace "$MASTER_NAMESPACE" '[.containers[]? | select(.labels["io.kubernetes.pod.namespace"]==$namespace)]|length')"
+            cri_sandbox_count="$(sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock pods -o json \
+              | jq -er --arg namespace "$MASTER_NAMESPACE" '[.items[]? | select(.labels["io.kubernetes.pod.namespace"]==$namespace)]|length')"
+            test "$cri_container_count" = "0"
+            test "$cri_sandbox_count" = "0"
+            if ! retained_pvcs="$(kubectl -n "$MASTER_NAMESPACE" get pvc \
               master-admin-mysql master-admin-redis master-admin-backup \
-              --ignore-not-found -o name)"
-            test -z "$(kubectl get pv \
+              --ignore-not-found -o name)"; then
+              echo "RESTORE PVC absence query failed" >&2
+              return 1
+            fi
+            test -z "$retained_pvcs"
+            if ! retained_pvs="$(kubectl get pv \
               provi-master-admin-mysql provi-master-admin-redis provi-master-admin-backup \
-              --ignore-not-found -o name)"
-            test -z "$(kubectl get storageclass provi-master-admin-local \
-              --ignore-not-found -o name)"
+              --ignore-not-found -o name)"; then
+              echo "RESTORE PV absence query failed" >&2
+              return 1
+            fi
+            test -z "$retained_pvs"
+
+            # Attempt 4의 keep/Retain StorageClass는 데이터 바이트를 담지 않으며,
+            # 삭제 시점의 새 PVC/PV 참조와 원자적으로 경쟁을 막을 수 없다. 따라서
+            # 복구 단계가 보존한 동일 Helm 소유 SC만 정확히 검증해 재사용한다.
+            retained_storageclass="$RUNNER_TEMP/provi-master-admin-retained-storageclass.json"
+            kubectl get storageclass provi-master-admin-local -o json > "$retained_storageclass"
+            jq -e \
+              --arg release "$MASTER_RELEASE" \
+              --arg namespace "$MASTER_NAMESPACE" '
+                .metadata.name == "provi-master-admin-local" and
+                .metadata.deletionTimestamp == null and
+                (.metadata.uid | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) and
+                (.metadata.resourceVersion | test("^[0-9]+$")) and
+                ((.metadata.finalizers // []) | length) == 0 and
+                .metadata.labels["app.kubernetes.io/name"] == "master-admin" and
+                .metadata.labels["app.kubernetes.io/instance"] == $release and
+                .metadata.labels["app.kubernetes.io/managed-by"] == "Helm" and
+                .metadata.labels["app.kubernetes.io/part-of"] == "provi-master" and
+                .metadata.labels["provi.dgu.ac.kr/plane"] == "management" and
+                .metadata.annotations["helm.sh/resource-policy"] == "keep" and
+                .metadata.annotations["meta.helm.sh/release-name"] == $release and
+                .metadata.annotations["meta.helm.sh/release-namespace"] == $namespace and
+                (.metadata.annotations | has("storageclass.kubernetes.io/is-default-class") | not) and
+                (.metadata.annotations | has("storageclass.beta.kubernetes.io/is-default-class") | not) and
+                .provisioner == "kubernetes.io/no-provisioner" and
+                .reclaimPolicy == "Retain" and
+                .volumeBindingMode == "WaitForFirstConsumer" and
+                (.parameters // {}) == {} and
+                (.mountOptions // []) == [] and
+                (.allowedTopologies // []) == [] and
+                (.allowVolumeExpansion // false) == false
+              ' "$retained_storageclass" >/dev/null
+
+            # Recovery가 보존한 바로 그 StorageClass인지 root-owned attestation과
+            # UID, resourceVersion, canonical full-object digest를 모두 대조한다.
+            attestation="$RETAINED_STORAGECLASS_ATTESTATION"
+            test -d /var/lib/provi-phase8a-attestations
+            test ! -L /var/lib/provi-phase8a-attestations
+            test "$(stat -Lc '%U:%G:%a' /var/lib/provi-phase8a-attestations)" = "root:root:555"
+            test -f "$attestation"
+            test ! -L "$attestation"
+            test "$(stat -Lc '%U:%G:%a:%h' "$attestation")" = "root:root:444:1"
+            test "$(wc -l < "$attestation")" = "11"
+            test "$(awk -F= '$1=="phase"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "PHASE8A_ATTEMPT4_RETAINED_BOOTSTRAP_RECOVERY"
+            test "$(awk -F= '$1=="source_restore_run_id"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "46177391216"
+            test "$(awk -F= '$1=="source_failed_marker_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "63462cc39949e89075da97ff1fa8119586700c401c479d6e11af5fbbcb9fb2bc"
+            test "$(awk -F= '$1=="cleanup_scope"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "exact-attempt4-retained-bootstrap-only"
+            test "$(awk -F= '$1=="storageclass_name"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "provi-master-admin-local"
+            test "$(awk -F= '$1=="storageclass_retained_exact"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "yes"
+            test "$(awk -F= '$1=="recovery_marker"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "/var/backups/provi/phase8a-attempt4-recovery-46177391216/PHASE8A_ATTEMPT4_RETAINED_BOOTSTRAP_RECOVERY_COMPLETE"
+            if ! recovery_marker_sha256="$(awk -F= '$1=="recovery_marker_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Recovery marker attested digest is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$recovery_marker_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Recovery marker attested digest is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_uid="$(awk -F= '$1=="storageclass_uid"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested UID is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+              echo "Retained StorageClass attested UID is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_resource_version="$(awk -F= '$1=="storageclass_resource_version"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested resourceVersion is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_resource_version" =~ ^[0-9]+$ ]]; then
+              echo "Retained StorageClass attested resourceVersion is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_canonical_sha256="$(awk -F= '$1=="storageclass_canonical_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested digest is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_canonical_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Retained StorageClass attested digest is invalid" >&2
+              return 1
+            fi
+            test "$(jq -r '.metadata.uid' "$retained_storageclass")" = "$storageclass_uid"
+            test "$(jq -r '.metadata.resourceVersion' "$retained_storageclass")" = "$storageclass_resource_version"
+            if ! live_canonical_sha256="$(jq -S -c '.' "$retained_storageclass" | sha256sum | awk '{print $1}')"; then
+              echo "Retained StorageClass canonical digest calculation failed" >&2
+              return 1
+            fi
+            test "$live_canonical_sha256" = "$storageclass_canonical_sha256"
+            if ! retained_pvc_refs="$(kubectl get pvc -A -o json | jq -er '[.items[] | select(.spec.storageClassName == "provi-master-admin-local")] | length')"; then
+              echo "RESTORE StorageClass PVC reference query failed" >&2
+              return 1
+            fi
+            test "$retained_pvc_refs" = "0"
+            if ! retained_pv_refs="$(kubectl get pv -o json | jq -er '[.items[] | select(.spec.storageClassName == "provi-master-admin-local")] | length')"; then
+              echo "RESTORE StorageClass PV reference query failed" >&2
+              return 1
+            fi
+            test "$retained_pv_refs" = "0"
+
+            # Reject every explicit in-tree PV filesystem path that aliases,
+            # contains, or is contained by the reviewed Admin storage root.
+            # Both local.path and legacy hostPath.path are covered and each path
+            # is canonicalized before comparison. CSI/custom volume handles are
+            # opaque identifiers rather than host paths and are rejected here;
+            # this gate never guesses an alias and never mutates any PV.
+            all_pvs="$RUNNER_TEMP/provi-master-admin-all-pvs.json"
+            path_sources="$RUNNER_TEMP/provi-master-admin-pv-path-sources.b64"
+            kubectl get pv -o json > "$all_pvs"
+            jq -e '
+              all(.items[];
+                ([.spec.local.path?,.spec.hostPath.path?] |
+                 map(select(type=="string")) | length) == 1)
+            ' "$all_pvs" >/dev/null || {
+              echo "A PV uses an unsupported, opaque, missing, or ambiguous volume source before RESTORE" >&2
+              return 1
+            }
+            jq -r '
+              .items[] | . as $pv |
+              [{source:"local",path:($pv.spec.local.path//null)},
+               {source:"hostPath",path:($pv.spec.hostPath.path//null)}][] |
+              select(.path|type=="string") |
+              {source:.source,name:$pv.metadata.name,path:.path} | @base64
+            ' "$all_pvs" > "$path_sources"
+            canonical_storage_root="$(realpath -m -- /var/lib/provi/master-admin)"
+            while IFS= read -r encoded; do
+              decoded="$(printf '%s' "$encoded" | base64 -d)"
+              source="$(jq -er '.source' <<<"$decoded")"
+              pv_name="$(jq -er '.name' <<<"$decoded")"
+              path="$(jq -er '.path' <<<"$decoded")"
+              case "$source" in local|hostPath) ;; *) return 1 ;; esac
+              case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "PV filesystem path contains a control character: $pv_name" >&2; return 1 ;; esac
+              case "$path" in /*) ;; *) echo "PV filesystem path is not absolute: $pv_name" >&2; return 1 ;; esac
+              canonical_path="$(realpath -m -- "$path")"
+              if test "$canonical_path" = "$canonical_storage_root" ||
+                 test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                 test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                 test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                echo "A foreign PV $source path overlaps the Master Admin storage root: $pv_name" >&2
+                return 1
+              fi
+            done < "$path_sources"
+
+            # A Pod or dormant controller template can consume the same bytes
+            # without a PV. Canonicalize every explicit hostPath in both live
+            # Pods and relevant built-in workload templates before Helm runs.
+            hostpath_sources="$RUNNER_TEMP/provi-master-admin-hostpath-sources.b64"
+            kubectl get pods -A -o json | jq -r '
+              .items[] as $pod | $pod.spec.volumes[]? |
+              select(.hostPath.path?|type=="string") |
+              {scope:"Pod",owner:($pod.metadata.namespace+"/"+$pod.metadata.name),path:.hostPath.path} | @base64
+            ' > "$hostpath_sources"
+            kubectl get deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch -A -o json | jq -r '
+              .items[] as $workload |
+              ((if $workload.kind=="CronJob" then $workload.spec.jobTemplate.spec.template.spec.volumes else $workload.spec.template.spec.volumes end)//[])[]? |
+              select(.hostPath.path?|type=="string") |
+              {scope:$workload.kind,owner:($workload.metadata.namespace+"/"+$workload.metadata.name),path:.hostPath.path} | @base64
+            ' >> "$hostpath_sources"
+            while IFS= read -r encoded; do
+              decoded="$(printf '%s' "$encoded" | base64 -d)"
+              scope="$(jq -er '.scope' <<<"$decoded")"
+              owner="$(jq -er '.owner' <<<"$decoded")"
+              path="$(jq -er '.path' <<<"$decoded")"
+              case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "$scope hostPath contains a control character: $owner" >&2; return 1 ;; esac
+              case "$path" in /*) ;; *) echo "$scope hostPath is not absolute: $owner" >&2; return 1 ;; esac
+              canonical_path="$(realpath -m -- "$path")"
+              if test "$canonical_path" = "$canonical_storage_root" ||
+                 test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                 test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                 test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                echo "A $scope hostPath overlaps the Master Admin storage root: $owner" >&2
+                return 1
+              fi
+            done < "$hostpath_sources"
+
+            # Backstop built-in and CRD/operator workload schemas by scanning
+            # every listable namespaced API object recursively. Values remain
+            # in the runner's private temporary directory and are not printed.
+            api_resources="$RUNNER_TEMP/provi-master-all-listable-namespaced-apis.txt"
+            kubectl api-resources --verbs=list --namespaced=true -o name | LC_ALL=C sort -u > "$api_resources"
+            test -s "$api_resources"
+            while IFS= read -r resource; do
+              test -n "$resource"
+              resource_objects="$RUNNER_TEMP/provi-master-generic-api-objects.json"
+              generic_hostpaths="$RUNNER_TEMP/provi-master-generic-hostpaths.b64"
+              kubectl get "$resource" -A -o json > "$resource_objects"
+              jq -r '[.. | objects | .hostPath? | select(type=="object") | .path? |
+                select(type=="string") | {path:.}][] | @base64' "$resource_objects" > "$generic_hostpaths"
+              while IFS= read -r encoded; do
+                test -n "$encoded" || continue
+                decoded="$(printf '%s' "$encoded" | base64 -d)"
+                path="$(jq -er '.path' <<<"$decoded")"
+                case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "Generic API hostPath contains a control character: $resource" >&2; return 1 ;; esac
+                case "$path" in /*) ;; *) echo "Generic API hostPath is not absolute: $resource" >&2; return 1 ;; esac
+                canonical_path="$(realpath -m -- "$path")"
+                if test "$canonical_path" = "$canonical_storage_root" ||
+                   test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                   test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                   test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                  echo "A listable API hostPath overlaps the Master Admin storage root: $resource" >&2
+                  return 1
+                fi
+              done < "$generic_hostpaths"
+            done < "$api_resources"
           }
 
           assert_namespace_not_exposed() {
-            local services workloads api_resources resource
+            local services workloads api_resources resource resource_objects
             services="$RUNNER_TEMP/master-admin-live-services.json"
             workloads="$RUNNER_TEMP/master-admin-live-workloads.json"
             api_resources="$RUNNER_TEMP/provi-master-namespaced-api-resources.txt"
@@ -704,13 +947,17 @@ jobs:
               mappings.getambassador.io httpproxies.projectcontour.io \
               virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
               if grep -Fxq "$resource" "$api_resources"; then
-                test -z "$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o name)"
+                if ! resource_objects="$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o name)"; then
+                  echo "Master Admin exposure query failed for $resource" >&2
+                  return 1
+                fi
+                test -z "$resource_objects"
               fi
             done
           }
 
           assert_monitoring_namespace_not_exposed() {
-            local services workloads api_resources resource node_exporter pods live_images
+            local services workloads api_resources resource resource_objects node_exporter pods live_images
             local monitoring_values prometheus_json alertmanager_json operator_json operator_args
             services="$RUNNER_TEMP/master-monitoring-live-services.json"
             workloads="$RUNNER_TEMP/master-monitoring-live-workloads.json"
@@ -828,7 +1075,11 @@ jobs:
               mappings.getambassador.io httpproxies.projectcontour.io \
               virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
               if grep -Fxq "$resource" "$api_resources"; then
-                test -z "$(kubectl -n "$MONITORING_NAMESPACE" get "$resource" -o name)"
+                if ! resource_objects="$(kubectl -n "$MONITORING_NAMESPACE" get "$resource" -o name)"; then
+                  echo "Master Monitoring exposure query failed for $resource" >&2
+                  return 1
+                fi
+                test -z "$resource_objects"
               fi
             done
           }
@@ -933,8 +1184,8 @@ jobs:
               require_precreated_secrets
               # RESTORE는 신규 retained PV를 데이터 복제 도구에 열어 주는 단 한 번의
               # 초기화 단계다. 기존 Helm release를 덮어쓰거나 애플리케이션을 기동하지 않는다.
-              # Helm 이력만 없는 상태는 불충분하다. keep/Retain으로 남은 PV/PVC를
-              # 재사용하지 않도록 release·StorageClass·PV·PVC 모두의 신규성을 먼저 증명한다.
+              # Helm 이력만 없는 상태는 불충분하다. keep/Retain으로 남은 PV/PVC가
+              # 없고, 정확한 Helm 소유의 무상태 StorageClass만 재사용됨을 먼저 증명한다.
               require_fresh_restore_storage
               helm upgrade --install "$MASTER_RELEASE" "$chart" \
                 --namespace "$MASTER_NAMESPACE" \
@@ -970,7 +1221,11 @@ jobs:
               test "$(jq -r '.adminFrontend.replicas' <<<"$values")" = "0"
               test "$(jq -r '.mysql.readOnly' <<<"$values")" = "false"
               test "$(jq -r '.redis.readOnly' <<<"$values")" = "false"
-              test -z "$(kubectl -n "$MASTER_NAMESPACE" get ingress -o name)"
+              if ! restore_ingresses="$(kubectl -n "$MASTER_NAMESPACE" get ingress -o name)"; then
+                echo "RESTORE ingress absence query failed" >&2
+                exit 1
+              fi
+              test -z "$restore_ingresses"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-mysql -o jsonpath='{.status.phase}')" = "Bound"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-redis -o jsonpath='{.status.phase}')" = "Bound"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-backup -o jsonpath='{.status.phase}')" = "Bound"
