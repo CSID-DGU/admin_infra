@@ -175,13 +175,39 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("--set-string runtimeMode=ACTIVE", self.source)
         self.assertNotIn("--set activation.confirmSingleWriter=true", self.source)
         self.assertNotIn("--set ingress.enabled=true", self.source)
-        self.assertNotIn("helm rollback", self.source)
 
     def test_merge_alone_cannot_dispatch_the_workflow(self):
         trigger = self.source.split("permissions:", 1)[0]
         self.assertIn("workflow_dispatch:", trigger)
         self.assertNotIn("push:", trigger)
         self.assertNotIn("pull_request:", trigger)
+
+    def test_dispatch_is_bound_to_the_reviewed_immutable_branch_and_environment(self):
+        trigger = self.source.split("permissions:", 1)[0]
+        source_validation = self.source.split(
+            "- name: 입력의 상호배타 경계 검증", 1
+        )[1].split("- name: Master Admin chart 소스 체크아웃", 1)[0]
+        execute = self.source.split("\n  execute:\n", 1)[1]
+        privileged_boundary = execute.split(
+            "- name: provi-master 제한 runner와 단일 노드 경계 검증", 1
+        )[1].split("- name: 체크아웃과 RESTORE/SHADOW chart 계약 검증", 1)[0]
+        self.assertIn("reviewed_head_sha:", trigger)
+        reviewed_input = trigger.split("reviewed_head_sha:", 1)[1]
+        self.assertIn("required: true", reviewed_input)
+        self.assertIn("REVIEWED_HEAD_SHA: ${{ inputs.reviewed_head_sha }}", source_validation)
+        self.assertIn('[[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', source_validation)
+        self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', source_validation)
+        self.assertIn(
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"',
+            source_validation,
+        )
+        self.assertIn("github.sha == inputs.reviewed_head_sha", execute)
+        self.assertIn("environment: phase8a-master-admin", execute)
+        self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', privileged_boundary)
+        self.assertIn(
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"',
+            privileged_boundary,
+        )
 
     def test_shared_operation_concurrency_is_exact(self):
         self.assertIn("group: proposed-stack-operation", self.source)
@@ -429,8 +455,8 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         self.assertIn('test "$retained_pv_refs" = "0"', gate)
         self.assertIn('test "$helm_secret_count" = "0"', gate)
         self.assertIn('test "$helm_configmap_count" = "0"', gate)
-        self.assertIn('sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps -a -o json', gate)
-        self.assertIn('sudo -n crictl --runtime-endpoint unix:///run/containerd/containerd.sock pods -o json', gate)
+        self.assertNotIn("sudo", self.source)
+        self.assertNotIn("crictl", self.source)
         self.assertIn('api-resources --verbs=list --namespaced=true -o name', gate)
         self.assertIn('A listable API hostPath overlaps the Master Admin storage root', gate)
         self.assertNotIn('test "$(helm', gate)
@@ -441,6 +467,41 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("--take-ownership", restore)
         self.assertLess(
             restore.index("require_fresh_restore_storage"),
+            restore.index('helm upgrade --install "$MASTER_RELEASE"'),
+        )
+
+    def test_restore_checks_exact_rendered_targets_and_fresh_host_consumers(self):
+        restore = self.source.rsplit("            restore)", 1)[1].split(
+            "            shadow)", 1
+        )[0]
+        exact_gate = self.source.split(
+            "assert_exact_rendered_restore_targets_absent()", 1
+        )[1].split("rendered_monitoring_crd_identities()", 1)[0]
+        host_gate = self.source.split(
+            "require_unprivileged_host_storage_consumers()", 1
+        )[1].split(
+            "assert_exact_rendered_restore_targets_absent()", 1
+        )[0]
+        self.assertIn("master-admin-restore.yaml", exact_gate)
+        self.assertIn("kubectl create --dry-run=client", exact_gate)
+        self.assertIn('kubectl get -f "$rendered" --ignore-not-found -o name', exact_gate)
+        self.assertIn("storageclass.storage.k8s.io/provi-master-admin-local", exact_gate)
+        for identity in (
+            "service/master-admin-mysql",
+            "service/master-admin-redis",
+            "service/master-admin-backend",
+            "service/master-admin-frontend",
+        ):
+            self.assertIn(identity, exact_gate)
+        self.assertIn("findmnt -rn -o FSROOT,TARGET", host_gate)
+        self.assertIn('test "$fsroot" = / && test "$target" = /', host_gate)
+        self.assertIn("/proc/[0-9]*", host_gate)
+        self.assertIn('"$process/cwd" "$process/root"', host_gate)
+        self.assertIn('"$process"/fd/*', host_gate)
+        self.assertIn('done < "$process/maps"', host_gate)
+        self.assertEqual(restore.count("require_fresh_host_storage_consumers"), 2)
+        self.assertLess(
+            restore.rindex("require_fresh_host_storage_consumers"),
             restore.index('helm upgrade --install "$MASTER_RELEASE"'),
         )
 
@@ -464,6 +525,9 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             "assert_namespace_not_exposed",
         ):
             self.assertIn(expected, restore)
+        self.assertIn("require_no_master_quarantine", restore)
+        self.assertIn("arm_restore_transaction_traps", restore)
+        self.assertNotIn("--rollback-on-failure", restore)
         self.assertNotIn("kubectl delete", restore)
         self.assertNotIn("helm uninstall", restore)
 
@@ -479,16 +543,92 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             "assert_namespace_not_exposed",
         ):
             self.assertIn(expected, shadow)
-        # A failed receipt/init gate must leave the target StatefulSets in the
-        # new read-only/blocked state.  Automatic rollback would reopen the
-        # prior RESTORE release, whose datastores are intentionally writable
-        # only for the one-time importer.
-        master_upgrade = shadow.split('helm upgrade --install "$MASTER_RELEASE"', 1)[1]
-        self.assertNotIn("--rollback-on-failure", master_upgrade)
+        safe_upgrade = shadow.split('helm upgrade "$MASTER_RELEASE" "$chart"', 1)[1].split(
+            "capture_shadow_safe_baseline", 1
+        )[0]
+        final_upgrade = shadow.split('helm upgrade --install "$MASTER_RELEASE"', 1)[1]
+        self.assertIn("--set adminBackend.replicas=0", safe_upgrade)
+        self.assertIn("--set adminFrontend.replicas=0", safe_upgrade)
+        self.assertNotIn("--rollback-on-failure", safe_upgrade)
+        self.assertIn("--rollback-on-failure", final_upgrade)
+        self.assertIn("--set adminBackend.replicas=1", final_upgrade)
+        self.assertIn("--set adminFrontend.replicas=1", final_upgrade)
+        self.assertIn("assert_live_shadow_apps_ready", shadow)
+        self.assertIn("capture_shadow_transaction_baseline", shadow)
+        self.assertIn("capture_shadow_safe_baseline", shadow)
+        self.assertIn("assert_live_shadow_safe", shadow)
+        safe_assertion = self.source.split("assert_live_shadow_safe()", 1)[1].split(
+            "wait_ready_pods()", 1
+        )[0]
+        self.assertIn(".spec.replicas == 0", safe_assertion)
+        self.assertIn("(.status.readyReplicas // 0) == 0", safe_assertion)
+        self.assertIn("(.status.availableReplicas // 0) == 0", safe_assertion)
+        self.assertIn("shadow_transaction_open=yes", shadow)
+        self.assertIn("arm_shadow_transaction_traps", shadow)
         self.assertIn('mysql.expectedReceiptSha256="$MYSQL_RECEIPT_SHA256"', shadow)
         self.assertIn('redis.expectedReceiptSha256="$REDIS_RECEIPT_SHA256"', shadow)
         self.assertNotIn("kubectl delete", shadow)
         self.assertNotIn("helm uninstall", shadow)
+        self.assertLess(
+            shadow.index('helm upgrade "$MASTER_RELEASE" "$chart"'),
+            shadow.index("capture_shadow_safe_baseline"),
+        )
+        self.assertLess(
+            shadow.index("capture_shadow_safe_baseline"),
+            shadow.index('helm upgrade --install "$MONITORING_RELEASE"'),
+        )
+        self.assertLess(
+            shadow.index("capture_shadow_safe_baseline"),
+            shadow.index('helm upgrade --install "$MASTER_RELEASE"'),
+        )
+
+    def test_restore_and_shadow_postchecks_are_transactional(self):
+        restore_cleanup = self.source.split(
+            "cleanup_failed_restore_transaction()", 1
+        )[1].split("cleanup_failed_shadow_transaction()", 1)[0]
+        shadow_cleanup = self.source.split(
+            "cleanup_failed_shadow_transaction()", 1
+        )[1].split("require_fresh_restore_storage()", 1)[0]
+        final_checks = self.source.rsplit("          case \"$ACTION\" in", 1)[1]
+        self.assertIn("quarantine_master_transaction", restore_cleanup)
+        self.assertIn('"$restore_quarantine_marker" restore-transaction-failed', restore_cleanup)
+        self.assertIn("Preserve it for forensics", restore_cleanup)
+        self.assertNotIn("helm uninstall", restore_cleanup)
+        self.assertNotIn("kubectl delete", restore_cleanup)
+        self.assertIn("restore_release_baseline", shadow_cleanup)
+        self.assertIn('test "$shadow_master_safe_established" = yes', shadow_cleanup)
+        self.assertIn("shadow-safe-promotion-failed", shadow_cleanup)
+        self.assertIn("shadow-safe-rollback-failed", shadow_cleanup)
+        self.assertIn('test "$shadow_monitoring_mutation_started" = yes', shadow_cleanup)
+        self.assertIn("quarantine_monitoring_transaction", shadow_cleanup)
+        self.assertIn('helm rollback "$release" "$revision"', self.source)
+        self.assertNotIn("helm uninstall", shadow_cleanup)
+        self.assertNotIn("cleanup_monitoring_storage_delta", self.source)
+        self.assertNotIn("cleanup_monitoring_crd_delta_last", self.source)
+        traps = self.source.split("arm_restore_transaction_traps()", 1)[1].split(
+            "require_fresh_restore_storage()", 1
+        )[0]
+        for signal, status in (("HUP", "129"), ("INT", "130"), ("TERM", "143")):
+            self.assertIn(
+                f"trap 'cleanup_failed_restore_transaction {status}' {signal}", traps
+            )
+            self.assertIn(
+                f"trap 'cleanup_failed_shadow_transaction {status}' {signal}", traps
+            )
+        self.assertIn("restore_transaction_open", traps)
+        self.assertIn("shadow_transaction_open", traps)
+        self.assertIn(" EXIT", traps)
+        self.assertIn("timeout-minutes: 180", self.source)
+        self.assertIn("test \"$(kubectl --request-timeout=20s get --raw=/readyz)\" = \"ok\"", final_checks)
+        self.assertLess(
+            final_checks.index("get --raw=/readyz"),
+            final_checks.index("restore_transaction_open=no"),
+        )
+        self.assertLess(
+            final_checks.index("get --raw=/readyz"),
+            final_checks.index("shadow_transaction_open=no"),
+        )
+        self.assertIn("trap - ERR EXIT HUP INT TERM", final_checks)
 
     def test_render_and_live_exposure_assertions_are_exhaustive(self):
         for expected in (
@@ -523,6 +663,11 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn("sha256sum --check --strict", self.source)
         self.assertIn('helm upgrade --install "$MONITORING_RELEASE"', self.source)
+        monitoring_install = self.source.rsplit(
+            'helm upgrade --install "$MONITORING_RELEASE"', 1
+        )[1].split("monitoring_live_values=", 1)[0]
+        self.assertNotIn("--rollback-on-failure", monitoring_install)
+        self.assertNotIn("--create-namespace", monitoring_install)
         self.assertEqual(
             self.source.count("--set prometheus-node-exporter.hostNetwork=false"), 2
         )
@@ -545,6 +690,149 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         self.assertIn(".spec.template.spec.hostPID == false", monitoring_assertion)
         self.assertIn("hostPort", monitoring_assertion)
         self.assertIn("ingresses.networking.k8s.io", monitoring_assertion)
+
+    def test_monitoring_crds_and_retained_storage_are_forensically_quarantined(self):
+        render = self.source.split(
+            "- name: 고정된 monitoring chart 준비 및 checksum 검증", 1
+        )[1].split("- name: Master Admin 경계 실행", 1)[0]
+        quarantine = self.source.split("quarantine_monitoring_transaction()", 1)[1].split(
+            "cleanup_failed_restore_transaction()", 1
+        )[0]
+        self.assertIn("--include-crds", render)
+        self.assertIn('test "$(wc -l < "$destination")" = 10', self.source)
+        for inventory in (
+            "monitoring_crd_inventory",
+            "monitoring_owned_inventory",
+            "monitoring_pvc_inventory",
+            "monitoring_pv_inventory",
+        ):
+            self.assertIn(inventory, quarantine)
+        self.assertIn("master-monitoring-failure-quarantine", self.source)
+        self.assertIn('test ! -s "$shadow_monitoring_crd_baseline"', self.source)
+        self.assertIn("quarantined-stopped-storage-preserved", quarantine)
+        self.assertIn("crd_baseline_sha256", quarantine)
+        self.assertIn("pvc_current_sha256", quarantine)
+        self.assertIn("pv_current_sha256", quarantine)
+        self.assertIn("prepare_monitoring_transaction_namespace", self.source)
+        self.assertIn("provi.dgu.ac.kr/transaction-run-id", self.source)
+        self.assertNotIn("helm uninstall", self.source)
+        self.assertNotRegex(
+            self.source,
+            r"kubectl(?:\s+-n\s+[^\n]+)?\s+delete\s+(?:pvc|pv|persistentvolume|persistentvolumeclaim|namespace|customresourcedefinition)",
+        )
+
+    def test_monitoring_first_install_has_fresh_host_and_capacity_gates(self):
+        trigger = self.source.split("permissions:", 1)[0]
+        validation = self.source.split("- name: 입력의 상호배타 경계 검증", 1)[1].split(
+            "- name: Master Admin chart 소스 체크아웃", 1
+        )[0]
+        attestation = self.source.split(
+            "require_root_monitoring_storage_attestation()", 1
+        )[1].split("require_fresh_monitoring_storage()", 1)[0]
+        gate = self.source.split("require_fresh_monitoring_storage()", 1)[1].split(
+            "prepare_monitoring_transaction_namespace()", 1
+        )[0]
+        host_gate = self.source.split(
+            "require_unprivileged_host_storage_consumers()", 1
+        )[1].split("assert_exact_rendered_restore_targets_absent()", 1)[0]
+        shadow = self.source.rsplit("\n            shadow)", 1)[1].split("\n            *)", 1)[0]
+        self.assertEqual(
+            self.source.count("--set-string prometheus.prometheusSpec.retention=24h"),
+            2,
+        )
+        self.assertEqual(
+            self.source.count("--set-string prometheus.prometheusSpec.retentionSize=8GiB"),
+            2,
+        )
+        self.assertIn('.prometheus.prometheusSpec.retention == "24h"', self.source)
+        self.assertIn('.prometheus.prometheusSpec.retentionSize == "8GiB"', self.source)
+        self.assertIn("monitoring_storage_attestation_sha256:", trigger)
+        self.assertIn(
+            "MONITORING_STORAGE_ATTESTATION_SHA256: ${{ inputs.monitoring_storage_attestation_sha256 }}",
+            validation,
+        )
+        self.assertIn(
+            '[[ "$MONITORING_STORAGE_ATTESTATION_SHA256" =~ ^[0-9a-f]{64}$ ]]',
+            validation,
+        )
+        self.assertIn(
+            "MONITORING_STORAGE_INTENT: /var/lib/provi-phase8a-attestations/shadow-monitoring-storage.intent",
+            self.source,
+        )
+        self.assertIn(
+            'shadow-monitoring-storage-run-${GITHUB_RUN_ID}.attestation', attestation
+        )
+        self.assertIn('require_exact_attestation_keys "$intent" 14', attestation)
+        self.assertIn('require_exact_attestation_keys "$run_attestation" 37', attestation)
+        self.assertIn(
+            'echo "$MONITORING_STORAGE_ATTESTATION_SHA256  $intent"', attestation
+        )
+        for expected in (
+            "root:root:555",
+            "root:root:444:1",
+            "reviewed_workflow_sha256",
+            "reviewed_ref",
+            "reviewed_head_sha",
+            "executor_setup_marker_sha256",
+            "executor_setup_manifest_sha256",
+            "docker_exact_baseline_sha256",
+            "github_run_id",
+            "github_run_attempt",
+            "monitoring_storage_empty",
+            "monitoring_mount_overlap_count",
+            "monitoring_process_consumer_count",
+            "monitoring_capacity_sample_sha256",
+            "monitoring_node_sample_sha256",
+            "docker_sample_sha256",
+            "host_memory_sample_sha256",
+            "master_node_sample_sha256",
+            "prometheus_cap_bytes",
+            "projected_storage_bytes",
+            "minimum_remaining_percent",
+            "minimum_mem_available_kib",
+            "minimum_mem_available_percent",
+            "node_disk_pressure",
+            "node_memory_pressure",
+            "node_pid_pressure",
+        ):
+            with self.subTest(attestation_field=expected):
+                self.assertIn(expected, attestation)
+        for expected in (
+            "require_root_monitoring_storage_attestation",
+            "df -P -B1 /var/lib",
+            "df -P -i /var/lib",
+            'test "$available_bytes" -ge 42949672960',
+            'test "$available_inodes" -ge 1000000',
+            'test "$available_memory_kib" -ge 16777216',
+            '"DiskPressure", "MemoryPressure", "PIDPressure"',
+            "provi-master-monitoring-local",
+            "provi-master-monitoring-prometheus",
+            "provi-master-monitoring-grafana",
+            "require_fresh_monitoring_host_storage_consumers",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, gate)
+        self.assertEqual(gate.count("require_fresh_monitoring_host_storage_consumers"), 2)
+        self.assertNotIn('realpath -m -- "$requested_root"', host_gate)
+        for forbidden in (
+            'find "/var/lib/provi/master-monitoring',
+            'stat "/var/lib/provi/master-monitoring',
+            'realpath "/var/lib/provi/master-monitoring',
+            'find "$root/prometheus"',
+            'find "$root/grafana"',
+            'stat -Lc \'%u:%g:%a\' "$root/prometheus"',
+            'stat -Lc \'%u:%g:%a\' "$root/grafana"',
+        ):
+            with self.subTest(forbidden_direct_root_traversal=forbidden):
+                self.assertNotIn(forbidden, self.source)
+        self.assertLess(
+            shadow.index("require_fresh_monitoring_storage"),
+            shadow.index('helm upgrade "$MASTER_RELEASE" "$chart"'),
+        )
+        self.assertLess(
+            shadow.index("require_fresh_monitoring_storage"),
+            shadow.index('helm upgrade --install "$MONITORING_RELEASE"'),
+        )
 
     def test_monitoring_images_and_operator_defaults_are_exactly_digest_pinned(self):
         pins = MONITORING_IMAGE_PINS.read_text()
@@ -600,10 +888,8 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertFalse(self.monitoring_validator_accepts(rendered))
 
-    def test_workflow_never_deletes_data_or_uses_ssh(self):
+    def test_cleanup_is_limited_to_exact_transaction_targets_and_no_ssh(self):
         for forbidden in (
-            "kubectl delete",
-            "helm uninstall",
             "kubeadm reset",
             "rm -rf",
             "appleboy/ssh-action",
@@ -612,6 +898,17 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, self.source)
+        delete_lines = [
+            line.strip()
+            for line in self.source.splitlines()
+            if line.strip().startswith("kubectl ") and " delete " in line
+        ]
+        self.assertTrue(delete_lines)
+        self.assertTrue(all(" delete pod " in line for line in delete_lines), delete_lines)
+        self.assertNotIn("helm uninstall", self.source)
+        self.assertNotIn("delete_exact_rendered_targets", self.source)
+        self.assertIn("kubectl create --dry-run=client", self.source)
+        self.assertIn('done < "$shadow_monitoring_crd_identities"', self.source)
 
     def test_external_actions_are_pinned_to_full_commits(self):
         for line in self.source.splitlines():
