@@ -633,11 +633,43 @@ cat "$FIXTURE_DIR/$resource"
         self.assertIn("/proc/[0-9]*", host_gate)
         self.assertIn('"$process/cwd" "$process/root"', host_gate)
         self.assertIn('"$process"/fd/*', host_gate)
-        self.assertIn('done < "$process/maps"', host_gate)
+        self.assertIn(
+            'done < <(cat -- "$process/maps" 2>/dev/null || :)', host_gate
+        )
+        self.assertNotIn('done < "$process/maps"', host_gate)
+        self.assertNotIn('test -r "$process/maps"', host_gate)
         self.assertEqual(restore.count("require_fresh_host_storage_consumers"), 2)
         self.assertLess(
             restore.rindex("require_fresh_host_storage_consumers"),
             restore.index('helm upgrade --install "$MASTER_RELEASE"'),
+        )
+
+    def test_procfs_maps_actual_open_failure_is_nonfatal_under_strict_shell(self):
+        completed = subprocess.run(
+            [
+                "bash",
+                "-c",
+                r'''
+set -Eeuo pipefail
+cat() {
+  printf '%s\n' '7f000000-7f001000 r--p 00000000 00:00 0 /var/lib/provi/master-admin/mysql/data'
+  return 13
+}
+maps_path=''
+while IFS= read -r maps_line; do
+  maps_path=$(awk '{for(i=1;i<=5;i++) $i=""; sub(/^[[:space:]]+/,""); print}' <<<"$maps_line")
+done < <(cat -- /proc/1/maps 2>/dev/null || :)
+printf '%s\n' "$maps_path"
+''',
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            completed.stdout.strip(),
+            "/var/lib/provi/master-admin/mysql/data",
         )
 
     def test_absence_queries_do_not_hide_kubectl_failures(self):
