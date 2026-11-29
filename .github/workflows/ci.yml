@@ -34,6 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          command -v ruby >/dev/null
           command -v shellcheck >/dev/null
           scripts=$(mktemp -d "$RUNNER_TEMP/workflow-run-scripts.XXXXXXXX")
           trap 'rm -rf -- "$scripts"' EXIT
@@ -42,14 +43,20 @@ jobs:
               \( -name '*.yml' -o -name '*.yaml' \) -print0 | LC_ALL=C sort -z
           )
           ((${#workflows[@]} > 0))
-          python3 .github/scripts/extract-workflow-run-blocks.py \
+          ruby .github/scripts/extract-workflow-run-blocks.rb \
             --output-dir "$scripts" "${workflows[@]}"
           mapfile -d '' run_scripts < <(
-            find "$scripts" -maxdepth 1 -type f -name '*-run.sh' -print0 | LC_ALL=C sort -z
+            find "$scripts" -maxdepth 1 -type f \
+              \( -name '*--bash.sh' -o -name '*--sh.sh' \) -print0 | LC_ALL=C sort -z
           )
           ((${#run_scripts[@]} > 0))
           for run_script in "${run_scripts[@]}"; do
-            shellcheck --norc --external-sources --shell bash \
+            case "$run_script" in
+              *--bash.sh) dialect='bash' ;;
+              *--sh.sh) dialect='sh' ;;
+              *) echo "Unknown extracted shell dialect: $run_script" >&2; exit 1 ;;
+            esac
+            shellcheck --norc --external-sources --shell "$dialect" \
               --exclude SC1091,SC2194,SC2050,SC2153,SC2154,SC2157,SC2043 \
               "$run_script"
           done
