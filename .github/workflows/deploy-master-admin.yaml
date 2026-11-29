@@ -754,7 +754,6 @@ jobs:
                   return 1
                 fi
               done
-              test -r "$process/maps" || continue
               while IFS= read -r maps_line; do
                 maps_path=$(awk '{for(i=1;i<=5;i++) $i=""; sub(/^[[:space:]]+/,""); print}' <<<"$maps_line")
                 [[ "$maps_path" == /* ]] || continue
@@ -763,7 +762,11 @@ jobs:
                   echo "A process memory map references the $label storage root" >&2
                   return 1
                 fi
-              done < "$process/maps"
+              # A mode-based `test -r` is not sufficient for procfs: Yama or
+              # ptrace policy can still reject the subsequent open.  Keep the
+              # unprivileged scan best-effort per process while the privileged
+              # orchestrator remains the authoritative all-process gate.
+              done < <(cat -- "$process/maps" 2>/dev/null || :)
             done
           }
 
