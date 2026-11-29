@@ -1721,7 +1721,8 @@ jobs:
             local attestation recovery_marker_sha256 storageclass_uid storageclass_resource_version storageclass_canonical_sha256 live_canonical_sha256
             local all_pvs path_sources source pv_name path canonical_path canonical_storage_root encoded decoded
             local helm_status_out helm_status_err helm_secret_count helm_configmap_count
-            local hostpath_sources scope owner workload_count
+            local workload_count resource_json resource_count
+            local hostpath_sources scope owner
             local api_resources resource resource_objects generic_hostpaths
 
             # helm list is paginated and therefore cannot authoritatively prove
@@ -1744,9 +1745,40 @@ jobs:
               -l "owner=helm,name=${MASTER_RELEASE}" -o json | jq -er '.items|length')"
             test "$helm_secret_count" = "0"
             test "$helm_configmap_count" = "0"
-            workload_count="$(kubectl -n "$MASTER_NAMESPACE" get \
-              pods,deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch \
-              --ignore-not-found -o json | jq -er '.items|length')"
+            # kubectl 1.33 emits zero bytes (with rc=0) when a comma-joined
+            # multi-resource query has no objects at all.  jq also exits 0 on
+            # empty input, which used to turn the reviewed empty baseline into
+            # workload_count="" and fail RESTORE silently.  Query every exact
+            # built-in resource independently and require a real *List JSON
+            # response before accepting its count.
+            workload_count=0
+            for resource in \
+              pods deployments.apps statefulsets.apps daemonsets.apps \
+              replicasets.apps replicationcontrollers jobs.batch cronjobs.batch; do
+              if ! resource_json="$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o json)"; then
+                echo "RESTORE workload inventory query failed: $resource" >&2
+                return 1
+              fi
+              if test -z "$resource_json"; then
+                echo "RESTORE workload inventory returned an empty response: $resource" >&2
+                return 1
+              fi
+              if ! resource_count="$(jq -er '
+                select(
+                  ((.kind | type) == "string") and
+                  (.kind | endswith("List")) and
+                  ((.items | type) == "array")
+                ) | .items | length
+              ' <<<"$resource_json")"; then
+                echo "RESTORE workload inventory is not a Kubernetes List: $resource" >&2
+                return 1
+              fi
+              if ! [[ "$resource_count" =~ ^[0-9]+$ ]]; then
+                echo "RESTORE workload inventory count is malformed: $resource" >&2
+                return 1
+              fi
+              workload_count=$((workload_count + resource_count))
+            done
             test "$workload_count" = "0"
             if ! retained_pvcs="$(kubectl -n "$MASTER_NAMESPACE" get pvc \
               master-admin-mysql master-admin-redis master-admin-backup \

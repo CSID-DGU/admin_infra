@@ -1,7 +1,9 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 
@@ -163,6 +165,87 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
                 check=False,
             )
             return completed.returncode == 0
+
+    def run_restore_workload_inventory(self, overrides=None, failing_resource=None):
+        """Execute the exact workflow inventory loop against a fake kubectl."""
+        gate = self.source.split("require_fresh_restore_storage()", 1)[1].split(
+            "assert_namespace_not_exposed()", 1
+        )[0]
+        start = gate.index("            workload_count=0")
+        terminal = '            test "$workload_count" = "0"'
+        end = gate.index(terminal, start) + len(terminal)
+        inventory = textwrap.dedent(gate[start:end])
+
+        resources = {
+            "pods": {"apiVersion": "v1", "kind": "List", "items": []},
+            "deployments.apps": {"apiVersion": "v1", "kind": "List", "items": []},
+            "statefulsets.apps": {"apiVersion": "v1", "kind": "List", "items": []},
+            "daemonsets.apps": {"apiVersion": "v1", "kind": "List", "items": []},
+            "replicasets.apps": {"apiVersion": "v1", "kind": "List", "items": []},
+            "replicationcontrollers": {"apiVersion": "v1", "kind": "List", "items": []},
+            "jobs.batch": {"apiVersion": "v1", "kind": "List", "items": []},
+            "cronjobs.batch": {"apiVersion": "v1", "kind": "List", "items": []},
+        }
+        resources.update(overrides or {})
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            fixture_dir = directory / "fixtures"
+            fixture_dir.mkdir()
+            for name, fixture in resources.items():
+                if fixture is not None:
+                    (fixture_dir / name).write_text(json.dumps(fixture))
+            if failing_resource:
+                (fixture_dir / f"{failing_resource}.exit").write_text("42\n")
+
+            kubectl = directory / "kubectl"
+            kubectl.write_text(
+                """#!/usr/bin/env bash
+set -eu
+test "$#" = 6
+test "$1" = -n
+test "$2" = "$MASTER_NAMESPACE"
+test "$3" = get
+test "$5" = -o
+test "$6" = json
+resource=$4
+printf '%s\\n' "$resource" >> "$FIXTURE_DIR/calls"
+if test -f "$FIXTURE_DIR/$resource.exit"; then
+  cat "$FIXTURE_DIR/$resource" 2>/dev/null || true
+  exit "$(cat "$FIXTURE_DIR/$resource.exit")"
+fi
+cat "$FIXTURE_DIR/$resource"
+"""
+            )
+            kubectl.chmod(0o755)
+            script = "\n".join(
+                (
+                    "set -euo pipefail",
+                    "restore_inventory() {",
+                    "  local workload_count resource_json resource_count resource",
+                    textwrap.indent(inventory, "  "),
+                    "}",
+                    "restore_inventory",
+                )
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "FIXTURE_DIR": str(fixture_dir),
+                    "MASTER_NAMESPACE": "provi-master",
+                    "PATH": f"{directory}:{env['PATH']}",
+                }
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+            calls = (fixture_dir / "calls").read_text().splitlines()
+            return completed, calls, list(resources)
 
     def test_only_probe_restore_shadow_can_be_dispatched(self):
         self.assertIn("options: [probe, restore, shadow]", self.source)
@@ -455,6 +538,17 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
         self.assertIn('test "$retained_pv_refs" = "0"', gate)
         self.assertIn('test "$helm_secret_count" = "0"', gate)
         self.assertIn('test "$helm_configmap_count" = "0"', gate)
+        self.assertIn("workload_count=0", gate)
+        self.assertIn('if ! resource_json="$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o json)"', gate)
+        self.assertIn('test -z "$resource_json"', gate)
+        self.assertIn('(.kind | endswith("List"))', gate)
+        self.assertIn('((.items | type) == "array")', gate)
+        self.assertIn('[[ "$resource_count" =~ ^[0-9]+$ ]]', gate)
+        self.assertIn('workload_count=$((workload_count + resource_count))', gate)
+        self.assertNotIn(
+            "pods,deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch",
+            gate,
+        )
         self.assertNotIn("sudo", self.source)
         self.assertNotIn("crictl", self.source)
         self.assertIn('api-resources --verbs=list --namespaced=true -o name', gate)
@@ -469,6 +563,39 @@ class Phase5G2BMasterAdminWorkflowContractTests(unittest.TestCase):
             restore.index("require_fresh_restore_storage"),
             restore.index('helm upgrade --install "$MASTER_RELEASE"'),
         )
+
+    def test_restore_workload_inventory_accepts_only_all_empty_lists(self):
+        completed, calls, resources = self.run_restore_workload_inventory()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(calls, resources)
+
+        one_workload = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "one"}}
+        completed, calls, _ = self.run_restore_workload_inventory(
+            {"pods": {"apiVersion": "v1", "kind": "List", "items": [one_workload]}}
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(calls[-1], "cronjobs.batch")
+
+    def test_restore_workload_inventory_fails_closed_on_query_and_json_anomalies(self):
+        malformed_cases = (
+            ("zero-byte-success", {"pods": None}),
+            ("status-object", {"pods": {"apiVersion": "v1", "kind": "Status"}}),
+            ("non-list-kind", {"pods": {"apiVersion": "v1", "kind": "Pod", "items": []}}),
+            ("non-array-items", {"pods": {"apiVersion": "v1", "kind": "List", "items": {}}}),
+        )
+        for label, overrides in malformed_cases:
+            with self.subTest(label=label):
+                completed, calls, _ = self.run_restore_workload_inventory(overrides)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(calls, ["pods"])
+
+        # kubectl can emit an empty List while still returning non-zero after
+        # an API connection failure.  The command status must win over stdout.
+        completed, calls, _ = self.run_restore_workload_inventory(
+            failing_resource="pods"
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(calls, ["pods"])
 
     def test_restore_checks_exact_rendered_targets_and_fresh_host_consumers(self):
         restore = self.source.rsplit("            restore)", 1)[1].split(
