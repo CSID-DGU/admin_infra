@@ -281,15 +281,23 @@ cat "$FIXTURE_DIR/$resource"
         self.assertIn('[[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', source_validation)
         self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', source_validation)
         self.assertIn(
-            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"',
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r3"',
             source_validation,
         )
         self.assertIn("github.sha == inputs.reviewed_head_sha", execute)
         self.assertIn("environment: phase8a-master-admin", execute)
         self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', privileged_boundary)
         self.assertIn(
-            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"',
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r3"',
             privileged_boundary,
+        )
+        self.assertEqual(
+            self.source.count("refs/heads/phase8a-master-admin-reviewed-r3"),
+            4,
+        )
+        self.assertNotIn(
+            "refs/heads/phase8a-master-admin-reviewed\n",
+            self.source,
         )
 
     def test_shared_operation_concurrency_is_exact(self):
