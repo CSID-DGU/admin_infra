@@ -33,6 +33,15 @@ on:
         required: false
         type: string
         default: ""
+      monitoring_storage_attestation_sha256:
+        description: "shadow 전용: root 오케스트레이터가 발행한 monitoring storage dispatch intent의 SHA-256"
+        required: false
+        type: string
+        default: ""
+      reviewed_head_sha:
+        description: "오케스트레이터가 검증한 보호된 Phase 8-A branch의 정확한 commit SHA"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -62,6 +71,8 @@ env:
   FARM_READONLY_CIDR: 192.168.2.198/32
   FARM_API_PORT: "6443"
   FARM_CONFIG_SERVER_PORT: "30482"
+  RETAINED_STORAGECLASS_ATTESTATION: /var/lib/provi-phase8a-attestations/attempt4-retained-storageclass.attestation
+  MONITORING_STORAGE_INTENT: /var/lib/provi-phase8a-attestations/shadow-monitoring-storage.intent
   REVIEWED_PROPOSED_SHA: cd0cecf6786a531c0f3c6227d298ba31e1455641
   REVIEWED_FRONTEND_SHA: bb1c5f80c9313619d7897c3a25a96032d2b2f6e4
   REVIEWED_BACKEND_SHA: d9be83b8fe699ba034fa5b3d5f50ce945d61c980
@@ -80,18 +91,24 @@ jobs:
           ACTION: ${{ inputs.action }}
           MYSQL_RECEIPT_SHA256: ${{ inputs.mysql_receipt_sha256 }}
           REDIS_RECEIPT_SHA256: ${{ inputs.redis_receipt_sha256 }}
+          MONITORING_STORAGE_ATTESTATION_SHA256: ${{ inputs.monitoring_storage_attestation_sha256 }}
+          REVIEWED_HEAD_SHA: ${{ inputs.reviewed_head_sha }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/main"
+          [[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"
+          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"
           case "$ACTION" in
             probe|restore)
               test -z "$MYSQL_RECEIPT_SHA256"
               test -z "$REDIS_RECEIPT_SHA256"
+              test -z "$MONITORING_STORAGE_ATTESTATION_SHA256"
               ;;
             shadow)
               [[ "$MYSQL_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]]
               [[ "$REDIS_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+              [[ "$MONITORING_STORAGE_ATTESTATION_SHA256" =~ ^[0-9a-f]{64}$ ]]
               ;;
             *)
               echo "지원하지 않는 action: $ACTION" >&2
@@ -298,13 +315,18 @@ jobs:
   execute:
     needs: [source, backend-image, frontend-image]
     if: >-
-      ${{ always() && needs.source.result == 'success' &&
+      ${{ always() && github.sha == inputs.reviewed_head_sha &&
+          needs.source.result == 'success' &&
           ((inputs.action == 'shadow' && needs.backend-image.result == 'success' && needs.frontend-image.result == 'success') ||
            (inputs.action != 'shadow' && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped')) }}
+    environment: phase8a-master-admin
     runs-on:
       group: provi-master-deploy
       labels: provi-master-deploy
-    timeout-minutes: 60
+    # SHADOW can consume 15m SAFE promotion + 15m monitoring Helm + three
+    # 10m readiness windows + 15m final Helm, followed by a 15m SAFE rollback
+    # and a 10m fail-stop quarantine.  Keep a wide cancellation/cleanup margin.
+    timeout-minutes: 180
     steps:
       - name: 현재 main의 승인된 workflow 검증기 체크아웃
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -334,9 +356,13 @@ jobs:
       - name: provi-master 제한 runner와 단일 노드 경계 검증
         env:
           KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
+          REVIEWED_HEAD_SHA: ${{ inputs.reviewed_head_sha }}
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"
+          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed"
           test "$(hostname)" = "CSID-DGU-Desktop"
           test "$(id -un)" = "svmanager"
           test -r "$KUBECONFIG"
@@ -347,7 +373,7 @@ jobs:
           test "$(kubectl get nodes -o json | jq '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length')" = "1"
           test "$(kubectl get nodes -o json | jq '.items | length')" = "1"
           test "$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')" = "provi-master"
-          for command in awk bash cmp diff find git helm jq kubectl mkdir mktemp sha256sum sort; do
+          for command in awk base64 basename bash cmp df diff find findmnt git helm jq kubectl mkdir mktemp readlink realpath seq sha256sum sleep sort stat wc; do
             command -v "$command" >/dev/null
           done
 
@@ -539,10 +565,13 @@ jobs:
           echo "$MONITORING_CHART_SHA256  $chart" | sha256sum --check --strict
           helm template "$MONITORING_RELEASE" "$chart" \
             --namespace "$MONITORING_NAMESPACE" \
+            --include-crds \
             --values proposed/ops/master-monitoring/values-shadow.yaml \
             --values workflow-source/.github/config/master-monitoring-image-pins.yaml \
             --set prometheus-node-exporter.hostNetwork=false \
             --set prometheus-node-exporter.hostPID=false \
+            --set-string prometheus.prometheusSpec.retention=24h \
+            --set-string prometheus.prometheusSpec.retentionSize=8GiB \
             > "$RUNNER_TEMP/master-monitoring-shadow.yaml"
           test -s "$RUNNER_TEMP/master-monitoring-shadow.yaml"
           bash workflow-source/.github/scripts/phase5g2b-monitoring-render-validator.sh \
@@ -555,6 +584,7 @@ jobs:
           ACTION: ${{ inputs.action }}
           MYSQL_RECEIPT_SHA256: ${{ inputs.mysql_receipt_sha256 }}
           REDIS_RECEIPT_SHA256: ${{ inputs.redis_receipt_sha256 }}
+          MONITORING_STORAGE_ATTESTATION_SHA256: ${{ inputs.monitoring_storage_attestation_sha256 }}
           PROPOSED_SHA: ${{ needs.source.outputs.proposed_sha }}
           FRONTEND_SHA: ${{ needs.source.outputs.frontend_sha }}
           BACKEND_SHA: ${{ needs.source.outputs.backend_sha }}
@@ -565,8 +595,25 @@ jobs:
           KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           chart=proposed/ops/master-admin/Chart
+          restore_transaction_open=no
+          shadow_transaction_open=no
+          restore_quarantine_marker=master-admin-restore-failure-quarantine
+          shadow_quarantine_marker=master-admin-shadow-failure-quarantine
+          monitoring_quarantine_marker=master-monitoring-failure-quarantine
+          shadow_master_previous_revision=
+          shadow_master_safe_established=no
+          shadow_master_previous_values="$RUNNER_TEMP/master-admin-shadow-previous-values.json"
+          shadow_monitoring_mutation_started=no
+          shadow_monitoring_preexisting=no
+          shadow_monitoring_previous_values="$RUNNER_TEMP/master-monitoring-shadow-previous-values.json"
+          shadow_monitoring_crd_identities="$RUNNER_TEMP/master-monitoring-rendered-crds.txt"
+          shadow_monitoring_crd_baseline="$RUNNER_TEMP/master-monitoring-crd-baseline.tsv"
+          shadow_monitoring_owned_baseline="$RUNNER_TEMP/master-monitoring-owned-baseline.tsv"
+          shadow_monitoring_pvc_baseline="$RUNNER_TEMP/master-monitoring-pvc-baseline.tsv"
+          shadow_monitoring_pv_baseline="$RUNNER_TEMP/master-monitoring-pv-baseline.tsv"
+          shadow_monitoring_namespace_preexisting=no
 
           require_secret_key() {
             local secret=$1 key=$2
@@ -640,24 +687,1289 @@ jobs:
             test "$(kubectl --kubeconfig="$farm_kubeconfig" auth can-i list pods -n default)" = "no"
           }
 
+          storage_path_overlaps() {
+            local candidate=$1 root=$2
+            test "$candidate" = "$root" ||
+              test "${candidate#"$root"/}" != "$candidate" ||
+              test "${root#"$candidate"/}" != "$root"
+          }
+
+          require_unprivileged_host_storage_consumers() {
+            local requested_root=$1 label=$2
+            local root mounts fsroot target process link fd path maps_line maps_path
+            # These reviewed absolute literals need no filesystem traversal to
+            # normalize.  In particular, svmanager cannot traverse the
+            # root:root 0750 monitoring parent and must never try to realpath,
+            # stat, or find inside that boundary.
+            case "$requested_root" in
+              /var/lib/provi/master-admin|/var/lib/provi/master-monitoring)
+                root=$requested_root
+                ;;
+              *)
+                echo "Unreviewed host storage root: $requested_root" >&2
+                return 1
+                ;;
+            esac
+            mounts=$(findmnt -rn -o FSROOT,TARGET)
+            test -n "$mounts"
+            while read -r fsroot target; do
+              test -n "$fsroot"
+              test -n "$target"
+              # The host root filesystem itself is expected.  A different mount
+              # whose filesystem root is / (for example a bind of / onto the
+              # Admin path) is not exempt and is rejected below.
+              if test "$fsroot" = / && test "$target" = /; then
+                continue
+              fi
+              if { [[ "$fsroot" == /* ]] && storage_path_overlaps "$fsroot" "$root"; } ||
+                 { [[ "$target" == /* ]] && storage_path_overlaps "$target" "$root"; }; then
+                echo "A non-root mount source root or target overlaps the $label storage root" >&2
+                return 1
+              fi
+            done <<<"$mounts"
+
+            # svmanager has no CRI or privilege-escalation contract.  For the
+            # practical non-malicious local-admin concurrency model, scan every
+            # process path the runner can inspect and fail on any overlap.  Root
+            # performs the same all-process gate in the lifecycle orchestrator
+            # immediately before dispatch.
+            for process in /proc/[0-9]*; do
+              test -d "$process" || continue
+              for link in "$process/cwd" "$process/root"; do
+                path=$(readlink -- "$link" 2>/dev/null) || continue
+                path=${path% (deleted)}
+                [[ "$path" == /* ]] || continue
+                if storage_path_overlaps "$path" "$root"; then
+                  echo "A process cwd/root references the $label storage root" >&2
+                  return 1
+                fi
+              done
+              for fd in "$process"/fd/*; do
+                test -e "$fd" || test -L "$fd" || continue
+                path=$(readlink -- "$fd" 2>/dev/null) || continue
+                path=${path% (deleted)}
+                [[ "$path" == /* ]] || continue
+                if storage_path_overlaps "$path" "$root"; then
+                  echo "A process file descriptor references the $label storage root" >&2
+                  return 1
+                fi
+              done
+              test -r "$process/maps" || continue
+              while IFS= read -r maps_line; do
+                maps_path=$(awk '{for(i=1;i<=5;i++) $i=""; sub(/^[[:space:]]+/,""); print}' <<<"$maps_line")
+                [[ "$maps_path" == /* ]] || continue
+                maps_path=${maps_path% (deleted)}
+                if storage_path_overlaps "$maps_path" "$root"; then
+                  echo "A process memory map references the $label storage root" >&2
+                  return 1
+                fi
+              done < "$process/maps"
+            done
+          }
+
+          require_fresh_host_storage_consumers() {
+            require_unprivileged_host_storage_consumers \
+              /var/lib/provi/master-admin "Master Admin"
+          }
+
+          require_fresh_monitoring_host_storage_consumers() {
+            require_unprivileged_host_storage_consumers \
+              /var/lib/provi/master-monitoring "Master monitoring"
+          }
+
+          assert_exact_rendered_restore_targets_absent() {
+            local rendered identities existing expected_existing
+            rendered="$RUNNER_TEMP/master-admin-restore.yaml"
+            identities="$RUNNER_TEMP/master-admin-restore-target-identities.txt"
+            existing="$RUNNER_TEMP/master-admin-restore-existing-targets.txt"
+            expected_existing=storageclass.storage.k8s.io/provi-master-admin-local
+            test -s "$rendered" || return 1
+            kubectl create --dry-run=client --validate=false -f "$rendered" -o name |
+              LC_ALL=C sort -u > "$identities" || return 1
+            test -s "$identities" || return 1
+            grep -Fxq service/master-admin-mysql "$identities" || return 1
+            grep -Fxq service/master-admin-redis "$identities" || return 1
+            grep -Fxq service/master-admin-backend "$identities" || return 1
+            grep -Fxq service/master-admin-frontend "$identities" || return 1
+            grep -Fxq "$expected_existing" "$identities" || return 1
+            if grep -Eq '^ingress([.]networking[.]k8s[.]io)?/' "$identities"; then
+              echo "RESTORE render unexpectedly contains an Ingress target" >&2
+              return 1
+            fi
+            if ! kubectl get -f "$rendered" --ignore-not-found -o name |
+                LC_ALL=C sort -u > "$existing"; then
+              echo "Could not query every exact rendered RESTORE target" >&2
+              return 1
+            fi
+            test "$(cat "$existing")" = "$expected_existing" || return 1
+          }
+
+          rendered_monitoring_crd_identities() {
+            local rendered=$1 destination=$2
+            test -s "$rendered" || return 1
+            awk '
+              function reset_document() { kind=""; name=""; in_metadata=0 }
+              function emit_document() {
+                if (kind == "CustomResourceDefinition" && name != "") {
+                  print "customresourcedefinition.apiextensions.k8s.io/" name
+                }
+              }
+              BEGIN { reset_document() }
+              /^---[[:space:]]*$/ { emit_document(); reset_document(); next }
+              /^kind:[[:space:]]*/ {
+                kind=$0; sub(/^kind:[[:space:]]*/, "", kind); next
+              }
+              /^metadata:[[:space:]]*$/ { in_metadata=1; next }
+              in_metadata && /^  name:[[:space:]]*/ {
+                name=$0; sub(/^  name:[[:space:]]*/, "", name); next
+              }
+              in_metadata && /^[^[:space:]]/ { in_metadata=0 }
+              END { emit_document() }
+            ' "$rendered" | LC_ALL=C sort -u > "$destination" || return 1
+            # kube-prometheus-stack 80.2.2 has exactly ten reviewed CRDs.
+            test "$(wc -l < "$destination")" = 10 || return 1
+          }
+
+          monitoring_crd_inventory() {
+            local destination=$1 identity object uid canonical digest
+            : > "$destination"
+            while IFS= read -r identity; do
+              test -n "$identity" || continue
+              object=$(kubectl get "$identity" --ignore-not-found -o json) || return 1
+              test -n "$object" || continue
+              uid=$(jq -er '.metadata.uid | select(type == "string" and length > 0)' \
+                <<<"$object") || return 1
+              canonical=$(jq -S -c '
+                del(.metadata.creationTimestamp,
+                    .metadata.generation,
+                    .metadata.managedFields,
+                    .metadata.resourceVersion,
+                    .status)
+              ' <<<"$object") || return 1
+              digest=$(printf '%s' "$canonical" | sha256sum | awk '{print $1}') || return 1
+              printf '%s\t%s\t%s\n' "$identity" "$uid" "$digest" >> "$destination"
+            done < "$shadow_monitoring_crd_identities"
+            LC_ALL=C sort -u -o "$destination" "$destination"
+          }
+
+          monitoring_owned_inventory() {
+            local destination=$1 resources resource objects namespace_name
+            destination=$(realpath -m -- "$destination")
+            : > "$destination"
+            resources="$RUNNER_TEMP/master-monitoring-listable-resources.txt"
+            namespace_name=$(kubectl get namespace "$MONITORING_NAMESPACE" \
+              --ignore-not-found -o name) || return 1
+            if test -n "$namespace_name"; then
+              kubectl api-resources --verbs=list --namespaced=true -o name |
+                LC_ALL=C sort -u > "$resources" || return 1
+              while IFS= read -r resource; do
+                test -n "$resource" || continue
+                case "$resource" in persistentvolumeclaims|events|events.events.k8s.io) continue ;; esac
+                objects="$RUNNER_TEMP/master-monitoring-owned-namespaced.json"
+                kubectl -n "$MONITORING_NAMESPACE" get "$resource" --ignore-not-found -o json \
+                  > "$objects" || return 1
+                jq -r --arg resource "$resource" --arg release "$MONITORING_RELEASE" '
+                  .items[]? |
+                  select(
+                    .metadata.labels["app.kubernetes.io/instance"] == $release or
+                    .metadata.annotations["meta.helm.sh/release-name"] == $release
+                  ) |
+                  ["namespaced", ($resource + "/" + .metadata.name), .metadata.uid] | @tsv
+                ' "$objects" >> "$destination" || return 1
+              done < "$resources"
+            fi
+
+            kubectl api-resources --verbs=list --namespaced=false -o name |
+              LC_ALL=C sort -u > "$resources" || return 1
+            while IFS= read -r resource; do
+              test -n "$resource" || continue
+              case "$resource" in
+                customresourcedefinitions.apiextensions.k8s.io|namespaces|persistentvolumes) continue ;;
+              esac
+              objects="$RUNNER_TEMP/master-monitoring-owned-cluster.json"
+              kubectl get "$resource" -o json > "$objects" || return 1
+              jq -r --arg resource "$resource" --arg release "$MONITORING_RELEASE" '
+                .items[]? |
+                select(
+                  .metadata.labels["app.kubernetes.io/instance"] == $release or
+                  .metadata.annotations["meta.helm.sh/release-name"] == $release
+                ) |
+                ["cluster", ($resource + "/" + .metadata.name), .metadata.uid] | @tsv
+              ' "$objects" >> "$destination" || return 1
+            done < "$resources"
+            LC_ALL=C sort -u -o "$destination" "$destination"
+          }
+
+          monitoring_pvc_inventory() {
+            local destination=$1 namespace_name
+            : > "$destination"
+            namespace_name=$(kubectl get namespace "$MONITORING_NAMESPACE" \
+              --ignore-not-found -o name) || return 1
+            test -n "$namespace_name" || return 0
+            kubectl -n "$MONITORING_NAMESPACE" get pvc -o json | jq -r '
+              .items[]? |
+              [("persistentvolumeclaim/" + .metadata.name), .metadata.uid] | @tsv
+            ' | LC_ALL=C sort -u > "$destination" || return 1
+          }
+
+          monitoring_pv_inventory() {
+            local destination=$1
+            kubectl get pv -o json | jq -r \
+              --arg namespace "$MONITORING_NAMESPACE" \
+              --arg release "$MONITORING_RELEASE" '
+              .items[]? |
+              select(
+                .spec.claimRef.namespace == $namespace or
+                .metadata.labels["app.kubernetes.io/instance"] == $release or
+                .metadata.annotations["meta.helm.sh/release-name"] == $release
+              ) |
+              [("persistentvolume/" + .metadata.name), .metadata.uid] | @tsv
+            ' | LC_ALL=C sort -u > "$destination" || return 1
+          }
+
+          capture_monitoring_transaction_inventory() {
+            local namespace_object
+            rendered_monitoring_crd_identities \
+              "$RUNNER_TEMP/master-monitoring-shadow.yaml" \
+              "$shadow_monitoring_crd_identities"
+            monitoring_crd_inventory "$shadow_monitoring_crd_baseline"
+            monitoring_owned_inventory "$shadow_monitoring_owned_baseline"
+            monitoring_pvc_inventory "$shadow_monitoring_pvc_baseline"
+            monitoring_pv_inventory "$shadow_monitoring_pv_baseline"
+            namespace_object=$(kubectl get namespace "$MONITORING_NAMESPACE" \
+              --ignore-not-found -o json) || return 1
+            if test -n "$namespace_object"; then
+              shadow_monitoring_namespace_preexisting=yes
+              jq -e \
+                '.metadata.uid | select(type == "string" and length > 0)' \
+                <<<"$namespace_object" >/dev/null || return 1
+            else
+              shadow_monitoring_namespace_preexisting=no
+            fi
+          }
+
+          attestation_value() {
+            local file=$1 key=$2
+            awk -v expected_key="$key" '
+              index($0, "=") > 1 {
+                key=substr($0, 1, index($0, "=") - 1)
+                if (key == expected_key) {
+                  count++
+                  value=substr($0, index($0, "=") + 1)
+                }
+              }
+              END {
+                if (count != 1) exit 1
+                print value
+              }
+            ' "$file"
+          }
+
+          require_exact_attestation_keys() {
+            local file=$1 expected_count=$2 actual_keys expected_keys
+            shift 2
+            test "$(awk 'END {print NR + 0}' "$file")" = "$expected_count" || return 1
+            actual_keys=$(awk -F= 'index($0, "=") > 1 {print $1}' "$file" | \
+              LC_ALL=C sort) || return 1
+            expected_keys=$(printf '%s\n' "$@" | LC_ALL=C sort) || return 1
+            test "$actual_keys" = "$expected_keys"
+          }
+
+          require_root_monitoring_storage_attestation() {
+            local attestation_dir intent run_attestation workflow_sha
+            local nonce executor_marker executor_marker_sha executor_manifest_sha docker_baseline_sha
+            local run_executor_marker run_executor_marker_sha run_executor_manifest_sha run_docker_baseline_sha
+            local sample_sha
+            attestation_dir=/var/lib/provi-phase8a-attestations
+            intent=$MONITORING_STORAGE_INTENT
+            run_attestation="$attestation_dir/shadow-monitoring-storage-run-${GITHUB_RUN_ID}.attestation"
+
+            [[ "$MONITORING_STORAGE_ATTESTATION_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+            test "$GITHUB_RUN_ATTEMPT" = 1
+            test -d "$attestation_dir"
+            test ! -L "$attestation_dir"
+            test "$(stat -Lc '%U:%G:%a' "$attestation_dir")" = root:root:555
+
+            test -f "$intent"
+            test ! -L "$intent"
+            test "$(stat -Lc '%U:%G:%a:%h' "$intent")" = root:root:444:1
+            echo "$MONITORING_STORAGE_ATTESTATION_SHA256  $intent" | \
+              sha256sum --check --strict
+            require_exact_attestation_keys "$intent" 14 \
+              phase attestation_state authorization_nonce \
+              reviewed_repository reviewed_workflow reviewed_workflow_sha256 \
+              reviewed_ref reviewed_head_sha executor_setup_marker \
+              executor_setup_marker_sha256 executor_setup_manifest_sha256 \
+              docker_exact_baseline_sha256 mysql_receipt_sha256 redis_receipt_sha256
+
+            workflow_sha=$(sha256sum \
+              workflow-source/.github/workflows/deploy-master-admin.yaml | awk '{print $1}')
+            [[ "$workflow_sha" =~ ^[0-9a-f]{64}$ ]]
+            test "$(attestation_value "$intent" phase)" = \
+              PHASE8A_MASTER_ADMIN_SHADOW_ORCHESTRATOR_RUN
+            test "$(attestation_value "$intent" attestation_state)" = \
+              shadow-monitoring-dispatch-intent
+            nonce=$(attestation_value "$intent" authorization_nonce)
+            [[ "$nonce" =~ ^[0-9a-f]{64}$ ]]
+            test "$(attestation_value "$intent" reviewed_repository)" = \
+              CSID-DGU/admin_infra
+            test "$(attestation_value "$intent" reviewed_workflow)" = \
+              .github/workflows/deploy-master-admin.yaml
+            test "$(attestation_value "$intent" reviewed_workflow_sha256)" = "$workflow_sha"
+            test "$(attestation_value "$intent" reviewed_ref)" = \
+              refs/heads/phase8a-master-admin-reviewed
+            test "$(attestation_value "$intent" reviewed_head_sha)" = "$GITHUB_SHA"
+            test "$(attestation_value "$intent" mysql_receipt_sha256)" = \
+              "$MYSQL_RECEIPT_SHA256"
+            test "$(attestation_value "$intent" redis_receipt_sha256)" = \
+              "$REDIS_RECEIPT_SHA256"
+            executor_marker=$(attestation_value "$intent" executor_setup_marker)
+            executor_marker_sha=$(attestation_value "$intent" executor_setup_marker_sha256)
+            executor_manifest_sha=$(attestation_value "$intent" executor_setup_manifest_sha256)
+            docker_baseline_sha=$(attestation_value "$intent" docker_exact_baseline_sha256)
+            [[ "$executor_marker" =~ ^/var/backups/provi/phase5g2b-provi-master-executor-[^/]+/PHASE5G2B_COMPLETE$ ]]
+            for sample_sha in \
+              "$executor_marker_sha" "$executor_manifest_sha" "$docker_baseline_sha"; do
+              [[ "$sample_sha" =~ ^[0-9a-f]{64}$ ]]
+            done
+
+            test -f "$run_attestation"
+            test ! -L "$run_attestation"
+            test "$(stat -Lc '%U:%G:%a:%h' "$run_attestation")" = root:root:444:1
+            require_exact_attestation_keys "$run_attestation" 37 \
+              phase attestation_state intent_path intent_sha256 \
+              github_run_id github_run_attempt reviewed_repository reviewed_workflow \
+              reviewed_workflow_sha256 reviewed_ref reviewed_head_sha \
+              executor_setup_marker executor_setup_marker_sha256 \
+              executor_setup_manifest_sha256 docker_exact_baseline_sha256 \
+              monitoring_storage_root monitoring_storage_root_metadata \
+              prometheus_root_metadata grafana_root_metadata monitoring_storage_empty \
+              monitoring_mount_overlap_count monitoring_process_consumer_count \
+              prometheus_cap_bytes projected_storage_bytes minimum_remaining_percent \
+              minimum_mem_available_kib minimum_mem_available_percent swap_policy \
+              node_ready node_disk_pressure node_memory_pressure node_pid_pressure \
+              monitoring_capacity_sample_sha256 monitoring_node_sample_sha256 \
+              docker_sample_sha256 host_memory_sample_sha256 master_node_sample_sha256
+
+            test "$(attestation_value "$run_attestation" phase)" = \
+              PHASE8A_MASTER_ADMIN_SHADOW_ORCHESTRATOR_RUN
+            test "$(attestation_value "$run_attestation" attestation_state)" = \
+              shadow-monitoring-run-authorized
+            test "$(attestation_value "$run_attestation" intent_path)" = "$intent"
+            test "$(attestation_value "$run_attestation" intent_sha256)" = \
+              "$MONITORING_STORAGE_ATTESTATION_SHA256"
+            test "$(attestation_value "$run_attestation" github_run_id)" = "$GITHUB_RUN_ID"
+            test "$(attestation_value "$run_attestation" github_run_attempt)" = \
+              "$GITHUB_RUN_ATTEMPT"
+            test "$(attestation_value "$run_attestation" reviewed_repository)" = \
+              CSID-DGU/admin_infra
+            test "$(attestation_value "$run_attestation" reviewed_workflow)" = \
+              .github/workflows/deploy-master-admin.yaml
+            test "$(attestation_value "$run_attestation" reviewed_workflow_sha256)" = \
+              "$workflow_sha"
+            test "$(attestation_value "$run_attestation" reviewed_ref)" = \
+              refs/heads/phase8a-master-admin-reviewed
+            test "$(attestation_value "$run_attestation" reviewed_head_sha)" = "$GITHUB_SHA"
+
+            run_executor_marker=$(attestation_value "$run_attestation" executor_setup_marker)
+            run_executor_marker_sha=$(attestation_value "$run_attestation" executor_setup_marker_sha256)
+            run_executor_manifest_sha=$(attestation_value "$run_attestation" executor_setup_manifest_sha256)
+            run_docker_baseline_sha=$(attestation_value "$run_attestation" docker_exact_baseline_sha256)
+            test "$run_executor_marker" = "$executor_marker"
+            test "$run_executor_marker_sha" = "$executor_marker_sha"
+            test "$run_executor_manifest_sha" = "$executor_manifest_sha"
+            test "$run_docker_baseline_sha" = "$docker_baseline_sha"
+
+            test "$(attestation_value "$run_attestation" monitoring_storage_root)" = \
+              /var/lib/provi/master-monitoring
+            test "$(attestation_value "$run_attestation" monitoring_storage_root_metadata)" = \
+              0:0:750
+            test "$(attestation_value "$run_attestation" prometheus_root_metadata)" = \
+              1000:2000:770
+            test "$(attestation_value "$run_attestation" grafana_root_metadata)" = \
+              472:472:770
+            test "$(attestation_value "$run_attestation" monitoring_storage_empty)" = yes
+            test "$(attestation_value "$run_attestation" monitoring_mount_overlap_count)" = 0
+            test "$(attestation_value "$run_attestation" monitoring_process_consumer_count)" = 0
+            test "$(attestation_value "$run_attestation" prometheus_cap_bytes)" = 8589934592
+            test "$(attestation_value "$run_attestation" projected_storage_bytes)" = 19327352832
+            test "$(attestation_value "$run_attestation" minimum_remaining_percent)" = 15
+            test "$(attestation_value "$run_attestation" minimum_mem_available_kib)" = 16777216
+            test "$(attestation_value "$run_attestation" minimum_mem_available_percent)" = 25
+            test "$(attestation_value "$run_attestation" swap_policy)" = disabled
+            test "$(attestation_value "$run_attestation" node_ready)" = True
+            test "$(attestation_value "$run_attestation" node_disk_pressure)" = False
+            test "$(attestation_value "$run_attestation" node_memory_pressure)" = False
+            test "$(attestation_value "$run_attestation" node_pid_pressure)" = False
+            for sample_sha in \
+              "$(attestation_value "$run_attestation" monitoring_capacity_sample_sha256)" \
+              "$(attestation_value "$run_attestation" monitoring_node_sample_sha256)" \
+              "$(attestation_value "$run_attestation" docker_sample_sha256)" \
+              "$(attestation_value "$run_attestation" host_memory_sample_sha256)" \
+              "$(attestation_value "$run_attestation" master_node_sample_sha256)"; do
+              [[ "$sample_sha" =~ ^[0-9a-f]{64}$ ]]
+            done
+          }
+
+          require_fresh_monitoring_storage() {
+            local available_bytes available_inodes available_memory_kib existing
+            test "$shadow_monitoring_namespace_preexisting" = no
+            require_root_monitoring_storage_attestation
+            # The root attestation proves that the protected monitoring path is
+            # empty, correctly owned, unmounted, and unused.  svmanager only
+            # rechecks the accessible backing filesystem and runtime signals.
+            available_bytes=$(df -P -B1 /var/lib | awk 'NR == 2 {print $4}')
+            available_inodes=$(df -P -i /var/lib | awk 'NR == 2 {print $4}')
+            [[ "$available_bytes" =~ ^[0-9]+$ ]]
+            [[ "$available_inodes" =~ ^[0-9]+$ ]]
+            test "$available_bytes" -ge 42949672960
+            test "$available_inodes" -ge 1000000
+            available_memory_kib=$(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo)
+            [[ "$available_memory_kib" =~ ^[0-9]+$ ]]
+            test "$available_memory_kib" -ge 16777216
+            kubectl get node provi-master -o json | jq -e '
+              .status.conditions as $conditions |
+              all(["DiskPressure", "MemoryPressure", "PIDPressure"][];
+                . as $expected |
+                any($conditions[]?;
+                  .type == $expected and .status == "False"))
+            ' >/dev/null
+            existing=$(kubectl get storageclass provi-master-monitoring-local \
+              --ignore-not-found -o name) || return 1
+            test -z "$existing"
+            existing=$(kubectl get pv \
+              provi-master-monitoring-prometheus provi-master-monitoring-grafana \
+              --ignore-not-found -o name) || return 1
+            test -z "$existing"
+            require_fresh_monitoring_host_storage_consumers
+            sleep 1
+            require_fresh_monitoring_host_storage_consumers
+          }
+
+          prepare_monitoring_transaction_namespace() {
+            local manifest namespace_object
+            test "$shadow_monitoring_namespace_preexisting" = no
+            manifest="$RUNNER_TEMP/master-monitoring-transaction-namespace.json"
+            kubectl create namespace "$MONITORING_NAMESPACE" \
+              --dry-run=client -o json | jq \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg sha "$GITHUB_SHA" '
+                .metadata.annotations = {
+                  "provi.dgu.ac.kr/transaction-run-id": $run_id,
+                  "provi.dgu.ac.kr/transaction-run-attempt": $run_attempt,
+                  "provi.dgu.ac.kr/reviewed-head-sha": $sha
+                }
+              ' > "$manifest"
+            namespace_object=$(kubectl create -f "$manifest" -o json) || return 1
+            jq -e \
+              --arg namespace "$MONITORING_NAMESPACE" \
+              --arg run_id "$GITHUB_RUN_ID" \
+              --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg sha "$GITHUB_SHA" '
+                .metadata.name == $namespace and
+                (.metadata.uid | type == "string" and length > 0) and
+                .metadata.annotations["provi.dgu.ac.kr/transaction-run-id"] == $run_id and
+                .metadata.annotations["provi.dgu.ac.kr/transaction-run-attempt"] == $run_attempt and
+                .metadata.annotations["provi.dgu.ac.kr/reviewed-head-sha"] == $sha
+              ' <<<"$namespace_object" >/dev/null
+          }
+
+          assert_release_absent() {
+            local release=$1 namespace=$2 label=$3
+            local status_out status_err helm_secret_count helm_configmap_count namespace_name
+            status_out="$RUNNER_TEMP/${label}-cleanup-status.out"
+            status_err="$RUNNER_TEMP/${label}-cleanup-status.err"
+            if helm status "$release" --namespace "$namespace" -o json \
+                >"$status_out" 2>"$status_err"; then
+              return 1
+            fi
+            test ! -s "$status_out" || return 1
+            grep -Fxq 'Error: release: not found' "$status_err" || return 1
+            namespace_name=$(kubectl get namespace "$namespace" --ignore-not-found -o name) || return 1
+            if test -z "$namespace_name"; then
+              return 0
+            fi
+            helm_secret_count=$(kubectl -n "$namespace" get secret \
+              -l "owner=helm,name=${release}" -o json | jq -er '.items|length') || return 1
+            helm_configmap_count=$(kubectl -n "$namespace" get configmap \
+              -l "owner=helm,name=${release}" -o json | jq -er '.items|length') || return 1
+            test "$helm_secret_count" = 0 || return 1
+            test "$helm_configmap_count" = 0 || return 1
+          }
+
+          assert_master_release_absent() {
+            assert_release_absent "$MASTER_RELEASE" "$MASTER_NAMESPACE" master-admin
+          }
+
+          canonical_release_values() {
+            local release=$1 namespace=$2 destination=$3
+            helm get values "$release" --namespace "$namespace" -o json |
+              jq -S -c '.' > "$destination" || return 1
+            test -s "$destination" || return 1
+          }
+
+          require_release_deployed() {
+            local release=$1 namespace=$2 label=$3 status
+            status="$RUNNER_TEMP/${label}-deployed-status.json"
+            helm status "$release" --namespace "$namespace" -o json > "$status" || return 1
+            jq -e '
+              .info.status == "deployed" and
+              (.version | type == "number" and . >= 1)
+            ' "$status" >/dev/null
+          }
+
+          restore_release_baseline() {
+            local release=$1 namespace=$2 revision=$3 expected_values=$4 label=$5
+            local current_values
+            current_values="$RUNNER_TEMP/${label}-cleanup-current-values.json"
+            if canonical_release_values "$release" "$namespace" "$current_values" &&
+               cmp -s "$expected_values" "$current_values" &&
+               require_release_deployed "$release" "$namespace" "$label"; then
+              return 0
+            fi
+            helm rollback "$release" "$revision" \
+              --namespace "$namespace" \
+              --cleanup-on-fail \
+              --wait \
+              --timeout 15m || return 1
+            canonical_release_values "$release" "$namespace" "$current_values" || return 1
+            cmp -s "$expected_values" "$current_values" || return 1
+            require_release_deployed "$release" "$namespace" "$label"
+          }
+
+          capture_shadow_transaction_baseline() {
+            local master_status monitoring_status monitoring_error
+            master_status="$RUNNER_TEMP/master-admin-shadow-previous-status.json"
+            monitoring_status="$RUNNER_TEMP/master-monitoring-shadow-previous-status.json"
+            monitoring_error="$RUNNER_TEMP/master-monitoring-shadow-previous-status.err"
+
+            capture_monitoring_transaction_inventory
+            helm status "$MASTER_RELEASE" --namespace "$MASTER_NAMESPACE" -o json > "$master_status"
+            shadow_master_previous_revision=$(jq -er '
+              select(.info.status == "deployed") |
+              .version | select(type == "number" and . >= 1)
+            ' "$master_status")
+            canonical_release_values "$MASTER_RELEASE" "$MASTER_NAMESPACE" \
+              "$shadow_master_previous_values"
+            jq -e \
+              '.dataMode | select(. == "RESTORE" or . == "SHADOW")' \
+              "$shadow_master_previous_values" >/dev/null
+
+            if helm status "$MONITORING_RELEASE" --namespace "$MONITORING_NAMESPACE" -o json \
+                >"$monitoring_status" 2>"$monitoring_error"; then
+              shadow_monitoring_preexisting=yes
+              test "$shadow_monitoring_namespace_preexisting" = yes
+              jq -e '
+                select(.info.status == "deployed") |
+                .version | select(type == "number" and . >= 1)
+              ' "$monitoring_status" >/dev/null
+              jq -e --arg version "$MONITORING_CHART_VERSION" '
+                .chart.metadata.name == "kube-prometheus-stack" and
+                .chart.metadata.version == $version
+              ' "$monitoring_status" >/dev/null
+              canonical_release_values "$MONITORING_RELEASE" "$MONITORING_NAMESPACE" \
+                "$shadow_monitoring_previous_values"
+              jq -e '
+                .prometheus.prometheusSpec.retention == "24h" and
+                .prometheus.prometheusSpec.retentionSize == "8GiB"
+              ' "$shadow_monitoring_previous_values" >/dev/null
+            else
+              shadow_monitoring_preexisting=no
+              test ! -s "$monitoring_status"
+              grep -Fxq 'Error: release: not found' "$monitoring_error"
+              assert_release_absent "$MONITORING_RELEASE" "$MONITORING_NAMESPACE" master-monitoring
+              test "$shadow_monitoring_namespace_preexisting" = no
+              test ! -s "$shadow_monitoring_crd_baseline"
+              test ! -s "$shadow_monitoring_owned_baseline"
+              test ! -s "$shadow_monitoring_pvc_baseline"
+              test ! -s "$shadow_monitoring_pv_baseline"
+            fi
+          }
+
+          capture_shadow_safe_baseline() {
+            local master_status
+            master_status="$RUNNER_TEMP/master-admin-shadow-safe-status.json"
+            helm status "$MASTER_RELEASE" --namespace "$MASTER_NAMESPACE" -o json \
+              > "$master_status"
+            shadow_master_previous_revision=$(jq -er '
+              select(.info.status == "deployed") |
+              .version | select(type == "number" and . >= 1)
+            ' "$master_status")
+            canonical_release_values "$MASTER_RELEASE" "$MASTER_NAMESPACE" \
+              "$shadow_master_previous_values"
+            jq -e \
+              --arg mysql "$MYSQL_RECEIPT_SHA256" \
+              --arg redis "$REDIS_RECEIPT_SHA256" '
+              .dataMode == "SHADOW" and
+              .runtimeMode == "SHADOW" and
+              .ingress.enabled == false and
+              .adminBackend.replicas == 0 and
+              .adminFrontend.replicas == 0 and
+              .mysql.readOnly == true and
+              .redis.readOnly == true and
+              .activation.confirmSingleWriter == false and
+              .mysql.expectedReceiptSha256 == $mysql and
+              .redis.expectedReceiptSha256 == $redis
+            ' "$shadow_master_previous_values" >/dev/null
+            shadow_master_safe_established=yes
+          }
+
+          require_no_master_quarantine() {
+            local markers
+            markers=$(kubectl -n "$MASTER_NAMESPACE" get configmap \
+              "$restore_quarantine_marker" "$shadow_quarantine_marker" \
+              "$monitoring_quarantine_marker" \
+              --ignore-not-found -o name) || return 1
+            test -z "$markers"
+          }
+
+          assert_master_quarantine_safe() {
+            local workloads services pods api_resources resource resource_objects
+            local release_selector
+            release_selector="app.kubernetes.io/instance=$MASTER_RELEASE"
+            workloads="$RUNNER_TEMP/master-admin-quarantine-workloads.json"
+            services="$RUNNER_TEMP/master-admin-quarantine-services.json"
+            pods="$RUNNER_TEMP/master-admin-quarantine-pods.json"
+            api_resources="$RUNNER_TEMP/master-admin-quarantine-api-resources.txt"
+            kubectl -n "$MASTER_NAMESPACE" get \
+              deployments.apps,statefulsets.apps,replicationcontrollers,daemonsets.apps,jobs.batch,cronjobs.batch \
+              --ignore-not-found -l "$release_selector" -o json > "$workloads" || return 1
+            jq -e --arg run_id "$GITHUB_RUN_ID" '
+              all(.items[]? | select(.kind == "Deployment" or .kind == "StatefulSet" or .kind == "ReplicationController");
+                (.spec.replicas // 0) == 0) and
+              all(.items[]? | select(.kind == "CronJob" or .kind == "Job");
+                .spec.suspend == true) and
+              all(.items[]? | select(.kind == "DaemonSet");
+                .spec.template.spec.nodeSelector["provi.dgu.ac.kr/quarantine-run"] == $run_id)
+            ' "$workloads" >/dev/null || return 1
+            kubectl -n "$MASTER_NAMESPACE" get pods -l "$release_selector" \
+              -o json > "$pods" || return 1
+            jq -e '.items | length == 0' "$pods" >/dev/null || return 1
+            kubectl -n "$MASTER_NAMESPACE" get services -l "$release_selector" \
+              -o json > "$services" || return 1
+            jq -e '
+              all(.items[]?;
+                (.spec.type // "ClusterIP") == "ClusterIP" and
+                ((.spec.externalIPs // []) | length == 0) and
+                ((.spec.loadBalancerSourceRanges // []) | length == 0) and
+                (.spec.loadBalancerIP // null) == null and
+                (.spec.loadBalancerClass // null) == null and
+                (.spec.externalName // null) == null and
+                all(.spec.ports[]?; (.nodePort // null) == null))
+            ' "$services" >/dev/null || return 1
+            kubectl api-resources --namespaced -o name > "$api_resources" || return 1
+            for resource in \
+              ingresses.networking.k8s.io \
+              gateways.gateway.networking.k8s.io \
+              httproutes.gateway.networking.k8s.io \
+              grpcroutes.gateway.networking.k8s.io \
+              tcproutes.gateway.networking.k8s.io \
+              tlsroutes.gateway.networking.k8s.io \
+              udproutes.gateway.networking.k8s.io \
+              routes.route.openshift.io \
+              ingressroutes.traefik.io ingressroutetcps.traefik.io ingressrouteudps.traefik.io \
+              ingressroutes.traefik.containo.us ingressroutetcps.traefik.containo.us ingressrouteudps.traefik.containo.us \
+              virtualservices.networking.istio.io gateways.networking.istio.io \
+              mappings.getambassador.io httpproxies.projectcontour.io \
+              virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
+              if grep -Fxq "$resource" "$api_resources"; then
+                resource_objects=$(kubectl -n "$MASTER_NAMESPACE" get "$resource" \
+                  -l "$release_selector" -o name) || return 1
+                test -z "$resource_objects" || return 1
+              fi
+            done
+          }
+
+          quarantine_master_transaction() {
+            local marker=$1 reason=$2 controller cronjob workload pod_count attempt controllers patch
+            local release_selector
+            release_selector="app.kubernetes.io/instance=$MASTER_RELEASE"
+            kubectl -n "$MASTER_NAMESPACE" create configmap "$marker" \
+              --from-literal=state=quarantined-stopped \
+              --from-literal=reason="$reason" \
+              --from-literal=reviewed_head_sha="$GITHUB_SHA" \
+              --from-literal=workflow_run_id="$GITHUB_RUN_ID" \
+              --from-literal=workflow_run_attempt="$GITHUB_RUN_ATTEMPT" || return 1
+            for workload in deployment.apps statefulset.apps replicationcontroller; do
+              controllers="$RUNNER_TEMP/master-admin-quarantine-${workload//./-}.txt"
+              kubectl -n "$MASTER_NAMESPACE" get "$workload" \
+                --ignore-not-found -l "$release_selector" -o name \
+                > "$controllers" || return 1
+              while IFS= read -r controller; do
+                test -n "$controller" || continue
+                kubectl -n "$MASTER_NAMESPACE" scale "$controller" --replicas=0 || return 1
+              done < "$controllers"
+            done
+            controllers="$RUNNER_TEMP/master-admin-quarantine-cronjobs.txt"
+            kubectl -n "$MASTER_NAMESPACE" get cronjob.batch \
+              --ignore-not-found -l "$release_selector" -o name \
+              > "$controllers" || return 1
+            while IFS= read -r cronjob; do
+              test -n "$cronjob" || continue
+              kubectl -n "$MASTER_NAMESPACE" patch "$cronjob" --type=merge \
+                -p '{"spec":{"suspend":true}}' || return 1
+            done < "$controllers"
+            controllers="$RUNNER_TEMP/master-admin-quarantine-daemonsets.txt"
+            kubectl -n "$MASTER_NAMESPACE" get daemonset.apps \
+              --ignore-not-found -l "$release_selector" -o name \
+              > "$controllers" || return 1
+            patch=$(jq -cn --arg run_id "$GITHUB_RUN_ID" '
+              {spec:{template:{spec:{nodeSelector:{"provi.dgu.ac.kr/quarantine-run":$run_id}}}}}
+            ') || return 1
+            while IFS= read -r controller; do
+              test -n "$controller" || continue
+              kubectl -n "$MASTER_NAMESPACE" patch "$controller" \
+                --type=merge -p "$patch" || return 1
+            done < "$controllers"
+            controllers="$RUNNER_TEMP/master-admin-quarantine-jobs.txt"
+            kubectl -n "$MASTER_NAMESPACE" get jobs.batch \
+              --ignore-not-found -l "$release_selector" -o name \
+              > "$controllers" || return 1
+            while IFS= read -r controller; do
+              test -n "$controller" || continue
+              kubectl -n "$MASTER_NAMESPACE" patch "$controller" --type=merge \
+                -p '{"spec":{"suspend":true}}' || return 1
+            done < "$controllers"
+            kubectl -n "$MASTER_NAMESPACE" delete pod -l "$release_selector" \
+              --ignore-not-found --wait=false || return 1
+            for attempt in $(seq 1 120); do
+              pod_count=$(kubectl -n "$MASTER_NAMESPACE" get pods \
+                -l "$release_selector" -o json | \
+                jq -er '.items | length') || return 1
+              if test "$pod_count" = 0 && assert_master_quarantine_safe; then
+                kubectl -n "$MASTER_NAMESPACE" get configmap "$marker" -o json | jq -e \
+                  --arg reason "$reason" --arg sha "$GITHUB_SHA" \
+                  --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" '
+                  .data == {
+                    reason: $reason,
+                    reviewed_head_sha: $sha,
+                    state: "quarantined-stopped",
+                    workflow_run_attempt: $run_attempt,
+                    workflow_run_id: $run_id
+                  }
+                ' >/dev/null || return 1
+                return 0
+              fi
+              sleep 5
+            done
+            return 1
+          }
+
+          assert_monitoring_quarantine_safe() {
+            local namespace_object workloads services pods api_resources resource resource_objects
+            namespace_object=$(kubectl get namespace "$MONITORING_NAMESPACE" \
+              --ignore-not-found -o json) || return 1
+            test -n "$namespace_object" || return 0
+            jq -e --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" '
+              .metadata.annotations["provi.dgu.ac.kr/transaction-run-id"] == $run_id and
+              .metadata.annotations["provi.dgu.ac.kr/transaction-run-attempt"] == $run_attempt
+            ' <<<"$namespace_object" >/dev/null || return 1
+            workloads="$RUNNER_TEMP/master-monitoring-quarantine-workloads.json"
+            services="$RUNNER_TEMP/master-monitoring-quarantine-services.json"
+            pods="$RUNNER_TEMP/master-monitoring-quarantine-pods.json"
+            api_resources="$RUNNER_TEMP/master-monitoring-quarantine-api-resources.txt"
+            kubectl -n "$MONITORING_NAMESPACE" get \
+              deployments.apps,statefulsets.apps,replicasets.apps,replicationcontrollers,daemonsets.apps,jobs.batch,cronjobs.batch \
+              --ignore-not-found -o json > "$workloads" || return 1
+            jq -e --arg run_id "$GITHUB_RUN_ID" '
+              .items as $items |
+              all($items[]?;
+                if (.kind == "Deployment" or .kind == "StatefulSet" or
+                    .kind == "ReplicaSet" or .kind == "ReplicationController") then
+                  (.spec.replicas // 0) == 0
+                elif (.kind == "DaemonSet") then
+                  .spec.template.spec.nodeSelector["provi.dgu.ac.kr/quarantine-run"] == $run_id
+                elif (.kind == "Job" or .kind == "CronJob") then
+                  .spec.suspend == true
+                else false end)
+            ' "$workloads" >/dev/null || return 1
+            kubectl -n "$MONITORING_NAMESPACE" get pods -o json > "$pods" || return 1
+            jq -e '.items | length == 0' "$pods" >/dev/null || return 1
+            kubectl -n "$MONITORING_NAMESPACE" get services -o json > "$services" || return 1
+            jq -e '
+              all(.items[]?;
+                (.spec.type // "ClusterIP") == "ClusterIP" and
+                ((.spec.externalIPs // []) | length == 0) and
+                ((.spec.loadBalancerSourceRanges // []) | length == 0) and
+                (.spec.loadBalancerIP // null) == null and
+                (.spec.loadBalancerClass // null) == null and
+                (.spec.externalName // null) == null and
+                all(.spec.ports[]?; (.nodePort // null) == null))
+            ' "$services" >/dev/null || return 1
+            kubectl api-resources --namespaced -o name > "$api_resources" || return 1
+            for resource in \
+              ingresses.networking.k8s.io \
+              gateways.gateway.networking.k8s.io \
+              httproutes.gateway.networking.k8s.io \
+              grpcroutes.gateway.networking.k8s.io \
+              tcproutes.gateway.networking.k8s.io \
+              tlsroutes.gateway.networking.k8s.io \
+              udproutes.gateway.networking.k8s.io \
+              routes.route.openshift.io \
+              ingressroutes.traefik.io ingressroutetcps.traefik.io ingressrouteudps.traefik.io \
+              ingressroutes.traefik.containo.us ingressroutetcps.traefik.containo.us ingressrouteudps.traefik.containo.us \
+              virtualservices.networking.istio.io gateways.networking.istio.io \
+              mappings.getambassador.io httpproxies.projectcontour.io \
+              virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
+              if grep -Fxq "$resource" "$api_resources"; then
+                resource_objects=$(kubectl -n "$MONITORING_NAMESPACE" get "$resource" \
+                  -o name) || return 1
+                test -z "$resource_objects" || return 1
+              fi
+            done
+          }
+
+          quiesce_monitoring_transaction_namespace() {
+            local controllers controller workload patch
+            for workload in deployment.apps statefulset.apps replicaset.apps replicationcontroller; do
+              controllers="$RUNNER_TEMP/master-monitoring-quarantine-${workload//./-}.txt"
+              kubectl -n "$MONITORING_NAMESPACE" get "$workload" \
+                --ignore-not-found -o name > "$controllers" || return 1
+              while IFS= read -r controller; do
+                test -n "$controller" || continue
+                kubectl -n "$MONITORING_NAMESPACE" scale "$controller" \
+                  --replicas=0 || return 1
+              done < "$controllers"
+            done
+            controllers="$RUNNER_TEMP/master-monitoring-quarantine-daemonsets.txt"
+            kubectl -n "$MONITORING_NAMESPACE" get daemonset.apps \
+              --ignore-not-found -o name > "$controllers" || return 1
+            patch=$(jq -cn --arg run_id "$GITHUB_RUN_ID" '
+              {spec:{template:{spec:{nodeSelector:{"provi.dgu.ac.kr/quarantine-run":$run_id}}}}}
+            ') || return 1
+            while IFS= read -r controller; do
+              test -n "$controller" || continue
+              kubectl -n "$MONITORING_NAMESPACE" patch "$controller" \
+                --type=merge -p "$patch" || return 1
+            done < "$controllers"
+            for workload in jobs.batch cronjobs.batch; do
+              controllers="$RUNNER_TEMP/master-monitoring-quarantine-${workload//./-}.txt"
+              kubectl -n "$MONITORING_NAMESPACE" get "$workload" \
+                --ignore-not-found -o name > "$controllers" || return 1
+              while IFS= read -r controller; do
+                test -n "$controller" || continue
+                kubectl -n "$MONITORING_NAMESPACE" patch "$controller" \
+                  --type=merge -p '{"spec":{"suspend":true}}' || return 1
+              done < "$controllers"
+            done
+            kubectl -n "$MONITORING_NAMESPACE" delete pod --all \
+              --ignore-not-found --wait=false || return 1
+          }
+
+          quarantine_monitoring_transaction() {
+            local reason=$1 marker_patch namespace_object attempt pod_count
+            local crd_current owned_current pvc_current pv_current
+            local crd_baseline_sha owned_baseline_sha pvc_baseline_sha pv_baseline_sha
+            local crd_current_sha owned_current_sha pvc_current_sha pv_current_sha namespace_uid
+            kubectl -n "$MASTER_NAMESPACE" create configmap "$monitoring_quarantine_marker" \
+              --from-literal=state=quarantining-preserved \
+              --from-literal=reason="$reason" \
+              --from-literal=reviewed_head_sha="$GITHUB_SHA" \
+              --from-literal=workflow_run_id="$GITHUB_RUN_ID" \
+              --from-literal=workflow_run_attempt="$GITHUB_RUN_ATTEMPT" || return 1
+
+            namespace_object=$(kubectl get namespace "$MONITORING_NAMESPACE" \
+              --ignore-not-found -o json) || return 1
+            if test -n "$namespace_object"; then
+              jq -e --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" '
+                .metadata.annotations["provi.dgu.ac.kr/transaction-run-id"] == $run_id and
+                .metadata.annotations["provi.dgu.ac.kr/transaction-run-attempt"] == $run_attempt
+              ' <<<"$namespace_object" >/dev/null || return 1
+              namespace_uid=$(jq -er '.metadata.uid' <<<"$namespace_object") || return 1
+              for attempt in $(seq 1 120); do
+                quiesce_monitoring_transaction_namespace || return 1
+                pod_count=$(kubectl -n "$MONITORING_NAMESPACE" get pods -o json | \
+                  jq -er '.items | length') || return 1
+                if test "$pod_count" = 0 && assert_monitoring_quarantine_safe; then
+                  break
+                fi
+                sleep 5
+              done
+              test "$attempt" -lt 120 || assert_monitoring_quarantine_safe || return 1
+            else
+              namespace_uid=absent
+            fi
+
+            crd_current="$RUNNER_TEMP/master-monitoring-crd-quarantine.tsv"
+            owned_current="$RUNNER_TEMP/master-monitoring-owned-quarantine.tsv"
+            pvc_current="$RUNNER_TEMP/master-monitoring-pvc-quarantine.tsv"
+            pv_current="$RUNNER_TEMP/master-monitoring-pv-quarantine.tsv"
+            monitoring_crd_inventory "$crd_current" || return 1
+            if test "$namespace_uid" = absent; then
+              : > "$owned_current"
+            else
+              monitoring_owned_inventory "$owned_current" || return 1
+            fi
+            monitoring_pvc_inventory "$pvc_current" || return 1
+            monitoring_pv_inventory "$pv_current" || return 1
+            crd_baseline_sha=$(sha256sum "$shadow_monitoring_crd_baseline" | awk '{print $1}') || return 1
+            owned_baseline_sha=$(sha256sum "$shadow_monitoring_owned_baseline" | awk '{print $1}') || return 1
+            pvc_baseline_sha=$(sha256sum "$shadow_monitoring_pvc_baseline" | awk '{print $1}') || return 1
+            pv_baseline_sha=$(sha256sum "$shadow_monitoring_pv_baseline" | awk '{print $1}') || return 1
+            crd_current_sha=$(sha256sum "$crd_current" | awk '{print $1}') || return 1
+            owned_current_sha=$(sha256sum "$owned_current" | awk '{print $1}') || return 1
+            pvc_current_sha=$(sha256sum "$pvc_current" | awk '{print $1}') || return 1
+            pv_current_sha=$(sha256sum "$pv_current" | awk '{print $1}') || return 1
+            marker_patch=$(jq -cn \
+              --arg state quarantined-stopped-storage-preserved \
+              --arg namespace_uid "$namespace_uid" \
+              --arg crd_baseline "$crd_baseline_sha" --arg crd_current "$crd_current_sha" \
+              --arg owned_baseline "$owned_baseline_sha" --arg owned_current "$owned_current_sha" \
+              --arg pvc_baseline "$pvc_baseline_sha" --arg pvc_current "$pvc_current_sha" \
+              --arg pv_baseline "$pv_baseline_sha" --arg pv_current "$pv_current_sha" '
+              {data:{state:$state,namespace_uid:$namespace_uid,
+                     crd_baseline_sha256:$crd_baseline,crd_current_sha256:$crd_current,
+                     owned_baseline_sha256:$owned_baseline,owned_current_sha256:$owned_current,
+                     pvc_baseline_sha256:$pvc_baseline,pvc_current_sha256:$pvc_current,
+                     pv_baseline_sha256:$pv_baseline,pv_current_sha256:$pv_current}}
+            ') || return 1
+            kubectl -n "$MASTER_NAMESPACE" patch configmap "$monitoring_quarantine_marker" \
+              --type=merge -p "$marker_patch" || return 1
+            kubectl -n "$MASTER_NAMESPACE" get configmap "$monitoring_quarantine_marker" \
+              -o json | jq -e '
+                .data.state == "quarantined-stopped-storage-preserved" and
+                all(.data.crd_baseline_sha256,.data.crd_current_sha256,
+                    .data.owned_baseline_sha256,.data.owned_current_sha256,
+                    .data.pvc_baseline_sha256,.data.pvc_current_sha256,
+                    .data.pv_baseline_sha256,.data.pv_current_sha256;
+                    test("^[0-9a-f]{64}$"))
+              ' >/dev/null
+          }
+
+          cleanup_failed_restore_transaction() {
+            local original_status=${1:-$?} cleanup_status=0
+            test "$original_status" -ne 0 || original_status=98
+            trap - ERR EXIT
+            trap '' HUP INT TERM
+            set +e
+            if test "$restore_transaction_open" = yes; then
+              # RESTORE may already have initialized retained host bytes.  Never
+              # erase Kubernetes storage metadata and pretend that the host is
+              # fresh again.  Preserve it for forensics, stop only release-owned
+              # workloads, and require an explicit recovery to remove the marker.
+              quarantine_master_transaction \
+                "$restore_quarantine_marker" restore-transaction-failed || \
+                cleanup_status=89
+            fi
+            if test "$cleanup_status" -ne 0; then
+              echo "RESTORE failure could not converge to the forensic quarantine" >&2
+              exit "$cleanup_status"
+            fi
+            exit "$original_status"
+          }
+
+          cleanup_failed_shadow_transaction() {
+            local original_status=${1:-$?} cleanup_status=0
+            test "$original_status" -ne 0 || original_status=98
+            trap - ERR EXIT
+            trap '' HUP INT TERM
+            set +e
+            if test "$shadow_transaction_open" = yes; then
+              if test "$shadow_master_safe_established" = yes; then
+                if ! restore_release_baseline \
+                    "$MASTER_RELEASE" "$MASTER_NAMESPACE" \
+                    "$shadow_master_previous_revision" "$shadow_master_previous_values" \
+                    master-admin-shadow-safe; then
+                  cleanup_status=92
+                  quarantine_master_transaction \
+                    "$shadow_quarantine_marker" shadow-safe-rollback-failed || \
+                    cleanup_status=93
+                fi
+              else
+                # RESTORE cannot be reopened once clone bytes exist: its init
+                # contract requires an empty data directory.  A failed one-way
+                # promotion therefore converges to a stopped forensic state.
+                quarantine_master_transaction \
+                  "$shadow_quarantine_marker" shadow-safe-promotion-failed || \
+                  cleanup_status=94
+              fi
+              if test "$shadow_monitoring_mutation_started" = yes; then
+                # Retained monitoring volumes may already contain bytes.  Keep
+                # CRDs, namespace, PVCs, PVs, and release metadata intact for a
+                # root-reviewed recovery; only quiesce the transaction namespace.
+                quarantine_monitoring_transaction shadow-transaction-failed || \
+                  cleanup_status=95
+              fi
+            fi
+            if test "$cleanup_status" -ne 0; then
+              echo "SHADOW failure could not restore the SAFE and monitoring baselines" >&2
+              exit "$cleanup_status"
+            fi
+            exit "$original_status"
+          }
+
+          arm_restore_transaction_traps() {
+            trap 'cleanup_failed_restore_transaction "$?"' ERR
+            trap 'cleanup_failed_restore_transaction 129' HUP
+            trap 'cleanup_failed_restore_transaction 130' INT
+            trap 'cleanup_failed_restore_transaction 143' TERM
+            trap 'status=$?; if test "$restore_transaction_open" = yes; then cleanup_failed_restore_transaction "$status"; fi' EXIT
+          }
+
+          arm_shadow_transaction_traps() {
+            trap 'cleanup_failed_shadow_transaction "$?"' ERR
+            trap 'cleanup_failed_shadow_transaction 129' HUP
+            trap 'cleanup_failed_shadow_transaction 130' INT
+            trap 'cleanup_failed_shadow_transaction 143' TERM
+            trap 'status=$?; if test "$shadow_transaction_open" = yes; then cleanup_failed_shadow_transaction "$status"; fi' EXIT
+          }
+
           require_fresh_restore_storage() {
-            # Helm 4 lists every release status by default. Do not add the removed
-            # --all flag or status filters: combined status filters can omit releases.
-            test "$(helm list \
-              --namespace "$MASTER_NAMESPACE" --filter "^${MASTER_RELEASE}$" \
-              -o json | jq 'length')" = "0"
-            test -z "$(kubectl -n "$MASTER_NAMESPACE" get pvc \
+            local retained_storageclass retained_pvcs retained_pvs retained_pvc_refs retained_pv_refs
+            local attestation recovery_marker_sha256 storageclass_uid storageclass_resource_version storageclass_canonical_sha256 live_canonical_sha256
+            local all_pvs path_sources source pv_name path canonical_path canonical_storage_root encoded decoded
+            local helm_status_out helm_status_err helm_secret_count helm_configmap_count
+            local hostpath_sources scope owner workload_count
+            local api_resources resource resource_objects generic_hostpaths
+
+            # helm list is paginated and therefore cannot authoritatively prove
+            # absence. Accept only the reviewed exact helm status not-found
+            # result, then cross-check both supported Helm storage backends.
+            test "$(kubectl get --raw=/readyz)" = "ok"
+            helm_status_out="$RUNNER_TEMP/master-admin-helm-status.out"
+            helm_status_err="$RUNNER_TEMP/master-admin-helm-status.err"
+            if helm status "$MASTER_RELEASE" --namespace "$MASTER_NAMESPACE" -o json \
+                >"$helm_status_out" 2>"$helm_status_err"; then
+              echo "RESTORE Helm release already exists" >&2
+              return 1
+            fi
+            test ! -s "$helm_status_out"
+            test "$(wc -l < "$helm_status_err")" = "1"
+            grep -Fxq 'Error: release: not found' "$helm_status_err"
+            helm_secret_count="$(kubectl -n "$MASTER_NAMESPACE" get secret \
+              -l "owner=helm,name=${MASTER_RELEASE}" -o json | jq -er '.items|length')"
+            helm_configmap_count="$(kubectl -n "$MASTER_NAMESPACE" get configmap \
+              -l "owner=helm,name=${MASTER_RELEASE}" -o json | jq -er '.items|length')"
+            test "$helm_secret_count" = "0"
+            test "$helm_configmap_count" = "0"
+            workload_count="$(kubectl -n "$MASTER_NAMESPACE" get \
+              pods,deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch \
+              --ignore-not-found -o json | jq -er '.items|length')"
+            test "$workload_count" = "0"
+            if ! retained_pvcs="$(kubectl -n "$MASTER_NAMESPACE" get pvc \
               master-admin-mysql master-admin-redis master-admin-backup \
-              --ignore-not-found -o name)"
-            test -z "$(kubectl get pv \
+              --ignore-not-found -o name)"; then
+              echo "RESTORE PVC absence query failed" >&2
+              return 1
+            fi
+            test -z "$retained_pvcs"
+            if ! retained_pvs="$(kubectl get pv \
               provi-master-admin-mysql provi-master-admin-redis provi-master-admin-backup \
-              --ignore-not-found -o name)"
-            test -z "$(kubectl get storageclass provi-master-admin-local \
-              --ignore-not-found -o name)"
+              --ignore-not-found -o name)"; then
+              echo "RESTORE PV absence query failed" >&2
+              return 1
+            fi
+            test -z "$retained_pvs"
+
+            # Attempt 4의 keep/Retain StorageClass는 데이터 바이트를 담지 않으며,
+            # 삭제 시점의 새 PVC/PV 참조와 원자적으로 경쟁을 막을 수 없다. 따라서
+            # 복구 단계가 보존한 동일 Helm 소유 SC만 정확히 검증해 재사용한다.
+            retained_storageclass="$RUNNER_TEMP/provi-master-admin-retained-storageclass.json"
+            kubectl get storageclass provi-master-admin-local -o json > "$retained_storageclass"
+            jq -e \
+              --arg release "$MASTER_RELEASE" \
+              --arg namespace "$MASTER_NAMESPACE" '
+                .metadata.name == "provi-master-admin-local" and
+                .metadata.deletionTimestamp == null and
+                (.metadata.uid | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")) and
+                (.metadata.resourceVersion | test("^[0-9]+$")) and
+                ((.metadata.finalizers // []) | length) == 0 and
+                .metadata.labels["app.kubernetes.io/name"] == "master-admin" and
+                .metadata.labels["app.kubernetes.io/instance"] == $release and
+                .metadata.labels["app.kubernetes.io/managed-by"] == "Helm" and
+                .metadata.labels["app.kubernetes.io/part-of"] == "provi-master" and
+                .metadata.labels["provi.dgu.ac.kr/plane"] == "management" and
+                .metadata.annotations["helm.sh/resource-policy"] == "keep" and
+                .metadata.annotations["meta.helm.sh/release-name"] == $release and
+                .metadata.annotations["meta.helm.sh/release-namespace"] == $namespace and
+                (.metadata.annotations | has("storageclass.kubernetes.io/is-default-class") | not) and
+                (.metadata.annotations | has("storageclass.beta.kubernetes.io/is-default-class") | not) and
+                .provisioner == "kubernetes.io/no-provisioner" and
+                .reclaimPolicy == "Retain" and
+                .volumeBindingMode == "WaitForFirstConsumer" and
+                (.parameters // {}) == {} and
+                (.mountOptions // []) == [] and
+                (.allowedTopologies // []) == [] and
+                (.allowVolumeExpansion // false) == false
+              ' "$retained_storageclass" >/dev/null
+
+            # Recovery가 보존한 바로 그 StorageClass인지 root-owned attestation과
+            # UID, resourceVersion, canonical full-object digest를 모두 대조한다.
+            attestation="$RETAINED_STORAGECLASS_ATTESTATION"
+            test -d /var/lib/provi-phase8a-attestations
+            test ! -L /var/lib/provi-phase8a-attestations
+            test "$(stat -Lc '%U:%G:%a' /var/lib/provi-phase8a-attestations)" = "root:root:555"
+            test -f "$attestation"
+            test ! -L "$attestation"
+            test "$(stat -Lc '%U:%G:%a:%h' "$attestation")" = "root:root:444:1"
+            test "$(wc -l < "$attestation")" = "11"
+            test "$(awk -F= '$1=="phase"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "PHASE8A_ATTEMPT4_RETAINED_BOOTSTRAP_RECOVERY"
+            test "$(awk -F= '$1=="source_restore_run_id"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "46177391216"
+            test "$(awk -F= '$1=="source_failed_marker_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "63462cc39949e89075da97ff1fa8119586700c401c479d6e11af5fbbcb9fb2bc"
+            test "$(awk -F= '$1=="cleanup_scope"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "exact-attempt4-retained-bootstrap-only"
+            test "$(awk -F= '$1=="storageclass_name"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "provi-master-admin-local"
+            test "$(awk -F= '$1=="storageclass_retained_exact"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "yes"
+            test "$(awk -F= '$1=="recovery_marker"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1)print v;else exit 1}' "$attestation")" = "/var/backups/provi/phase8a-attempt4-recovery-46177391216/PHASE8A_ATTEMPT4_RETAINED_BOOTSTRAP_RECOVERY_COMPLETE"
+            if ! recovery_marker_sha256="$(awk -F= '$1=="recovery_marker_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Recovery marker attested digest is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$recovery_marker_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Recovery marker attested digest is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_uid="$(awk -F= '$1=="storageclass_uid"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested UID is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_uid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+              echo "Retained StorageClass attested UID is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_resource_version="$(awk -F= '$1=="storageclass_resource_version"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested resourceVersion is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_resource_version" =~ ^[0-9]+$ ]]; then
+              echo "Retained StorageClass attested resourceVersion is invalid" >&2
+              return 1
+            fi
+            if ! storageclass_canonical_sha256="$(awk -F= '$1=="storageclass_canonical_sha256"{n++;v=substr($0,index($0,"=")+1)} END{if(n==1&&v!="")print v;else exit 1}' "$attestation")"; then
+              echo "Retained StorageClass attested digest is absent or duplicated" >&2
+              return 1
+            fi
+            if ! [[ "$storageclass_canonical_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Retained StorageClass attested digest is invalid" >&2
+              return 1
+            fi
+            test "$(jq -r '.metadata.uid' "$retained_storageclass")" = "$storageclass_uid"
+            test "$(jq -r '.metadata.resourceVersion' "$retained_storageclass")" = "$storageclass_resource_version"
+            if ! live_canonical_sha256="$(jq -S -c '.' "$retained_storageclass" | sha256sum | awk '{print $1}')"; then
+              echo "Retained StorageClass canonical digest calculation failed" >&2
+              return 1
+            fi
+            test "$live_canonical_sha256" = "$storageclass_canonical_sha256"
+            if ! retained_pvc_refs="$(kubectl get pvc -A -o json | jq -er '[.items[] | select(.spec.storageClassName == "provi-master-admin-local")] | length')"; then
+              echo "RESTORE StorageClass PVC reference query failed" >&2
+              return 1
+            fi
+            test "$retained_pvc_refs" = "0"
+            if ! retained_pv_refs="$(kubectl get pv -o json | jq -er '[.items[] | select(.spec.storageClassName == "provi-master-admin-local")] | length')"; then
+              echo "RESTORE StorageClass PV reference query failed" >&2
+              return 1
+            fi
+            test "$retained_pv_refs" = "0"
+
+            # Reject every explicit in-tree PV filesystem path that aliases,
+            # contains, or is contained by the reviewed Admin storage root.
+            # Both local.path and legacy hostPath.path are covered and each path
+            # is canonicalized before comparison. CSI/custom volume handles are
+            # opaque identifiers rather than host paths and are rejected here;
+            # this gate never guesses an alias and never mutates any PV.
+            all_pvs="$RUNNER_TEMP/provi-master-admin-all-pvs.json"
+            path_sources="$RUNNER_TEMP/provi-master-admin-pv-path-sources.b64"
+            kubectl get pv -o json > "$all_pvs"
+            jq -e '
+              all(.items[];
+                ([.spec.local.path?,.spec.hostPath.path?] |
+                 map(select(type=="string")) | length) == 1)
+            ' "$all_pvs" >/dev/null || {
+              echo "A PV uses an unsupported, opaque, missing, or ambiguous volume source before RESTORE" >&2
+              return 1
+            }
+            jq -r '
+              .items[] | . as $pv |
+              [{source:"local",path:($pv.spec.local.path//null)},
+               {source:"hostPath",path:($pv.spec.hostPath.path//null)}][] |
+              select(.path|type=="string") |
+              {source:.source,name:$pv.metadata.name,path:.path} | @base64
+            ' "$all_pvs" > "$path_sources"
+            canonical_storage_root="$(realpath -m -- /var/lib/provi/master-admin)"
+            while IFS= read -r encoded; do
+              decoded="$(printf '%s' "$encoded" | base64 -d)"
+              source="$(jq -er '.source' <<<"$decoded")"
+              pv_name="$(jq -er '.name' <<<"$decoded")"
+              path="$(jq -er '.path' <<<"$decoded")"
+              case "$source" in local|hostPath) ;; *) return 1 ;; esac
+              case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "PV filesystem path contains a control character: $pv_name" >&2; return 1 ;; esac
+              case "$path" in /*) ;; *) echo "PV filesystem path is not absolute: $pv_name" >&2; return 1 ;; esac
+              canonical_path="$(realpath -m -- "$path")"
+              if test "$canonical_path" = "$canonical_storage_root" ||
+                 test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                 test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                 test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                echo "A foreign PV $source path overlaps the Master Admin storage root: $pv_name" >&2
+                return 1
+              fi
+            done < "$path_sources"
+
+            # A Pod or dormant controller template can consume the same bytes
+            # without a PV. Canonicalize every explicit hostPath in both live
+            # Pods and relevant built-in workload templates before Helm runs.
+            hostpath_sources="$RUNNER_TEMP/provi-master-admin-hostpath-sources.b64"
+            kubectl get pods -A -o json | jq -r '
+              .items[] as $pod | $pod.spec.volumes[]? |
+              select(.hostPath.path?|type=="string") |
+              {scope:"Pod",owner:($pod.metadata.namespace+"/"+$pod.metadata.name),path:.hostPath.path} | @base64
+            ' > "$hostpath_sources"
+            kubectl get deployments.apps,statefulsets.apps,daemonsets.apps,replicasets.apps,replicationcontrollers,jobs.batch,cronjobs.batch -A -o json | jq -r '
+              .items[] as $workload |
+              ((if $workload.kind=="CronJob" then $workload.spec.jobTemplate.spec.template.spec.volumes else $workload.spec.template.spec.volumes end)//[])[]? |
+              select(.hostPath.path?|type=="string") |
+              {scope:$workload.kind,owner:($workload.metadata.namespace+"/"+$workload.metadata.name),path:.hostPath.path} | @base64
+            ' >> "$hostpath_sources"
+            while IFS= read -r encoded; do
+              decoded="$(printf '%s' "$encoded" | base64 -d)"
+              scope="$(jq -er '.scope' <<<"$decoded")"
+              owner="$(jq -er '.owner' <<<"$decoded")"
+              path="$(jq -er '.path' <<<"$decoded")"
+              case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "$scope hostPath contains a control character: $owner" >&2; return 1 ;; esac
+              case "$path" in /*) ;; *) echo "$scope hostPath is not absolute: $owner" >&2; return 1 ;; esac
+              canonical_path="$(realpath -m -- "$path")"
+              if test "$canonical_path" = "$canonical_storage_root" ||
+                 test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                 test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                 test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                echo "A $scope hostPath overlaps the Master Admin storage root: $owner" >&2
+                return 1
+              fi
+            done < "$hostpath_sources"
+
+            # Backstop built-in and CRD/operator workload schemas by scanning
+            # every listable namespaced API object recursively. Values remain
+            # in the runner's private temporary directory and are not printed.
+            api_resources="$RUNNER_TEMP/provi-master-all-listable-namespaced-apis.txt"
+            kubectl api-resources --verbs=list --namespaced=true -o name | LC_ALL=C sort -u > "$api_resources"
+            test -s "$api_resources"
+            while IFS= read -r resource; do
+              test -n "$resource"
+              resource_objects="$RUNNER_TEMP/provi-master-generic-api-objects.json"
+              generic_hostpaths="$RUNNER_TEMP/provi-master-generic-hostpaths.b64"
+              kubectl get "$resource" -A -o json > "$resource_objects"
+              jq -r '[.. | objects | .hostPath? | select(type=="object") | .path? |
+                select(type=="string") | {path:.}][] | @base64' "$resource_objects" > "$generic_hostpaths"
+              while IFS= read -r encoded; do
+                test -n "$encoded" || continue
+                decoded="$(printf '%s' "$encoded" | base64 -d)"
+                path="$(jq -er '.path' <<<"$decoded")"
+                case "$path" in *$'\n'*|*$'\r'*|*$'\t'*) echo "Generic API hostPath contains a control character: $resource" >&2; return 1 ;; esac
+                case "$path" in /*) ;; *) echo "Generic API hostPath is not absolute: $resource" >&2; return 1 ;; esac
+                canonical_path="$(realpath -m -- "$path")"
+                if test "$canonical_path" = "$canonical_storage_root" ||
+                   test "$canonical_path" = / || test "$canonical_storage_root" = / ||
+                   test "${canonical_path#"$canonical_storage_root"/}" != "$canonical_path" ||
+                   test "${canonical_storage_root#"$canonical_path"/}" != "$canonical_storage_root"; then
+                  echo "A listable API hostPath overlaps the Master Admin storage root: $resource" >&2
+                  return 1
+                fi
+              done < "$generic_hostpaths"
+            done < "$api_resources"
           }
 
           assert_namespace_not_exposed() {
-            local services workloads api_resources resource
+            local services workloads api_resources resource resource_objects
             services="$RUNNER_TEMP/master-admin-live-services.json"
             workloads="$RUNNER_TEMP/master-admin-live-workloads.json"
             api_resources="$RUNNER_TEMP/provi-master-namespaced-api-resources.txt"
@@ -704,13 +2016,17 @@ jobs:
               mappings.getambassador.io httpproxies.projectcontour.io \
               virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
               if grep -Fxq "$resource" "$api_resources"; then
-                test -z "$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o name)"
+                if ! resource_objects="$(kubectl -n "$MASTER_NAMESPACE" get "$resource" -o name)"; then
+                  echo "Master Admin exposure query failed for $resource" >&2
+                  return 1
+                fi
+                test -z "$resource_objects"
               fi
             done
           }
 
           assert_monitoring_namespace_not_exposed() {
-            local services workloads api_resources resource node_exporter pods live_images
+            local services workloads api_resources resource resource_objects node_exporter pods live_images
             local monitoring_values prometheus_json alertmanager_json operator_json operator_args
             services="$RUNNER_TEMP/master-monitoring-live-services.json"
             workloads="$RUNNER_TEMP/master-monitoring-live-workloads.json"
@@ -828,7 +2144,11 @@ jobs:
               mappings.getambassador.io httpproxies.projectcontour.io \
               virtualservers.k8s.nginx.org transportservers.k8s.nginx.org; do
               if grep -Fxq "$resource" "$api_resources"; then
-                test -z "$(kubectl -n "$MONITORING_NAMESPACE" get "$resource" -o name)"
+                if ! resource_objects="$(kubectl -n "$MONITORING_NAMESPACE" get "$resource" -o name)"; then
+                  echo "Master Monitoring exposure query failed for $resource" >&2
+                  return 1
+                fi
+                test -z "$resource_objects"
               fi
             done
           }
@@ -901,6 +2221,40 @@ jobs:
                   and .ports == [{"port":9090,"protocol":"TCP"}])' >/dev/null
           }
 
+          assert_live_shadow_safe() {
+            local deployment
+            assert_live_shadow_identity "$PROPOSED_SHA" "$BACKEND_SHA" "$FRONTEND_SHA" \
+              "$MYSQL_RECEIPT_SHA256" "$REDIS_RECEIPT_SHA256"
+            for deployment in "$MASTER_RELEASE-backend" "$MASTER_RELEASE-frontend"; do
+              kubectl -n "$MASTER_NAMESPACE" get deployment "$deployment" -o json | \
+                jq -e '
+                  .spec.replicas == 0 and
+                  (.status.replicas // 0) == 0 and
+                  (.status.readyReplicas // 0) == 0 and
+                  (.status.availableReplicas // 0) == 0
+                ' >/dev/null
+            done
+          }
+
+          assert_live_shadow_apps_ready() {
+            local deployment values
+            assert_live_shadow_identity "$PROPOSED_SHA" "$BACKEND_SHA" "$FRONTEND_SHA" \
+              "$MYSQL_RECEIPT_SHA256" "$REDIS_RECEIPT_SHA256"
+            values=$(live_values)
+            test "$(jq -r '.adminBackend.replicas' <<<"$values")" = "1"
+            test "$(jq -r '.adminFrontend.replicas' <<<"$values")" = "1"
+            for deployment in "$MASTER_RELEASE-backend" "$MASTER_RELEASE-frontend"; do
+              kubectl -n "$MASTER_NAMESPACE" get deployment "$deployment" -o json | \
+                jq -e '
+                  .spec.replicas == 1 and
+                  .status.observedGeneration >= .metadata.generation and
+                  .status.updatedReplicas == 1 and
+                  .status.readyReplicas == 1 and
+                  .status.availableReplicas == 1
+                ' >/dev/null
+            done
+          }
+
           wait_ready_pods() {
             local selector=$1 label=$2 _attempt pods
             for _attempt in $(seq 1 120); do
@@ -930,15 +2284,21 @@ jobs:
             restore)
               test -z "$MYSQL_RECEIPT_SHA256"
               test -z "$REDIS_RECEIPT_SHA256"
+              require_no_master_quarantine
               require_precreated_secrets
               # RESTORE는 신규 retained PV를 데이터 복제 도구에 열어 주는 단 한 번의
               # 초기화 단계다. 기존 Helm release를 덮어쓰거나 애플리케이션을 기동하지 않는다.
-              # Helm 이력만 없는 상태는 불충분하다. keep/Retain으로 남은 PV/PVC를
-              # 재사용하지 않도록 release·StorageClass·PV·PVC 모두의 신규성을 먼저 증명한다.
+              # Helm 이력만 없는 상태는 불충분하다. keep/Retain으로 남은 PV/PVC가
+              # 없고, 정확한 Helm 소유의 무상태 StorageClass만 재사용됨을 먼저 증명한다.
               require_fresh_restore_storage
+              assert_exact_rendered_restore_targets_absent
+              require_fresh_host_storage_consumers
+              sleep 1
+              require_fresh_host_storage_consumers
+              restore_transaction_open=yes
+              arm_restore_transaction_traps
               helm upgrade --install "$MASTER_RELEASE" "$chart" \
                 --namespace "$MASTER_NAMESPACE" \
-                --rollback-on-failure \
                 --wait \
                 --timeout 15m \
                 --history-max 20 \
@@ -970,7 +2330,11 @@ jobs:
               test "$(jq -r '.adminFrontend.replicas' <<<"$values")" = "0"
               test "$(jq -r '.mysql.readOnly' <<<"$values")" = "false"
               test "$(jq -r '.redis.readOnly' <<<"$values")" = "false"
-              test -z "$(kubectl -n "$MASTER_NAMESPACE" get ingress -o name)"
+              if ! restore_ingresses="$(kubectl -n "$MASTER_NAMESPACE" get ingress -o name)"; then
+                echo "RESTORE ingress absence query failed" >&2
+                false
+              fi
+              test -z "$restore_ingresses"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-mysql -o jsonpath='{.status.phase}')" = "Bound"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-redis -o jsonpath='{.status.phase}')" = "Bound"
               test "$(kubectl -n "$MASTER_NAMESPACE" get pvc master-admin-backup -o jsonpath='{.status.phase}')" = "Bound"
@@ -983,6 +2347,7 @@ jobs:
               [[ "$REDIS_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ ]]
               test -n "$BACKEND_REPOSITORY"
               test -n "$FRONTEND_REPOSITORY"
+              require_no_master_quarantine
               require_precreated_secrets
               values=$(live_values)
               case "$(jq -r '.dataMode' <<<"$values")" in
@@ -999,37 +2364,28 @@ jobs:
               monitoring_chart="$RUNNER_TEMP/kube-prometheus-stack-${MONITORING_CHART_VERSION}.tgz"
               test -f "$monitoring_chart"
               echo "$MONITORING_CHART_SHA256  $monitoring_chart" | sha256sum --check --strict
-              # 기존 FARM monitoring release에는 접근하지 않는다. Master monitoring은
-              # 별도 namespace/release로 먼저 기동하고, 실패해도 Admin writer는 열리지 않는다.
-              helm upgrade --install "$MONITORING_RELEASE" "$monitoring_chart" \
-                --namespace "$MONITORING_NAMESPACE" \
-                --create-namespace \
-                --values proposed/ops/master-monitoring/values-shadow.yaml \
-                --values workflow-source/.github/config/master-monitoring-image-pins.yaml \
-                --set prometheus-node-exporter.hostNetwork=false \
-                --set prometheus-node-exporter.hostPID=false \
-                --rollback-on-failure \
-                --wait \
-                --timeout 15m \
-                --history-max 20
-              wait_ready_pods "app.kubernetes.io/instance=$MONITORING_RELEASE" "Helm-managed monitoring Pods"
-              prometheus_name=$(kubectl -n "$MONITORING_NAMESPACE" get prometheus -o json | \
-                jq -er '.items | select(length == 1) | .[0].metadata.name')
-              alertmanager_name=$(kubectl -n "$MONITORING_NAMESPACE" get alertmanager -o json | \
-                jq -er '.items | select(length == 1) | .[0].metadata.name')
-              wait_ready_pods "prometheus=$prometheus_name" "Prometheus operator workload"
-              wait_ready_pods "alertmanager=$alertmanager_name" "Alertmanager operator workload"
-              kubectl -n "$MONITORING_NAMESPACE" get pvc -o json | \
-                jq -e '.items | length >= 2 and all(.[]; .status.phase == "Bound")' >/dev/null
-              assert_monitoring_namespace_not_exposed
-              helm upgrade --install "$MASTER_RELEASE" "$chart" \
+              capture_shadow_transaction_baseline
+              if test "$shadow_monitoring_preexisting" = no; then
+                # Fail before the one-way RESTORE -> SAFE mutation unless the
+                # exact root pre-dispatch intent and this run's post-gate
+                # authorization attestation are both present and bound.
+                require_fresh_monitoring_storage
+              fi
+              shadow_transaction_open=yes
+              arm_shadow_transaction_traps
+
+              # One-way RESTORE -> SAFE promotion.  There is intentionally no
+              # --rollback-on-failure here: after clone bytes exist, reopening
+              # the writable RESTORE revision is neither valid nor safe.
+              helm upgrade "$MASTER_RELEASE" "$chart" \
                 --namespace "$MASTER_NAMESPACE" \
-                --create-namespace \
                 --wait \
                 --timeout 15m \
                 --history-max 20 \
                 --set-string dataMode=SHADOW \
                 --set-string runtimeMode=SHADOW \
+                --set adminBackend.replicas=0 \
+                --set adminFrontend.replicas=0 \
                 --set ingress.enabled=false \
                 --set mysql.readOnly=true \
                 --set redis.readOnly=true \
@@ -1052,8 +2408,79 @@ jobs:
                 --set-string mysql.image.digest="$MYSQL_DIGEST" \
                 --set-string redis.image.repository="$REDIS_REPOSITORY" \
                 --set-string redis.image.digest="$REDIS_DIGEST"
-              assert_live_shadow_identity "$PROPOSED_SHA" "$BACKEND_SHA" "$FRONTEND_SHA" \
-                "$MYSQL_RECEIPT_SHA256" "$REDIS_RECEIPT_SHA256"
+              assert_live_shadow_safe
+              assert_namespace_not_exposed
+              capture_shadow_safe_baseline
+
+              # 기존 FARM monitoring release에는 접근하지 않는다. A matching
+              # existing master release is observed without mutation.  A first
+              # install receives a transaction-owned namespace and is preserved,
+              # stopped, and marked for recovery on any later failure.
+              if test "$shadow_monitoring_preexisting" = no; then
+                shadow_monitoring_mutation_started=yes
+                prepare_monitoring_transaction_namespace
+                helm upgrade --install "$MONITORING_RELEASE" "$monitoring_chart" \
+                  --namespace "$MONITORING_NAMESPACE" \
+                  --values proposed/ops/master-monitoring/values-shadow.yaml \
+                  --values workflow-source/.github/config/master-monitoring-image-pins.yaml \
+                  --set prometheus-node-exporter.hostNetwork=false \
+                  --set prometheus-node-exporter.hostPID=false \
+                  --set-string prometheus.prometheusSpec.retention=24h \
+                  --set-string prometheus.prometheusSpec.retentionSize=8GiB \
+                  --wait \
+                  --timeout 15m \
+                  --history-max 20
+              fi
+              monitoring_live_values="$RUNNER_TEMP/master-monitoring-live-values.json"
+              canonical_release_values "$MONITORING_RELEASE" "$MONITORING_NAMESPACE" \
+                "$monitoring_live_values"
+              jq -e '
+                .prometheus.prometheusSpec.retention == "24h" and
+                .prometheus.prometheusSpec.retentionSize == "8GiB"
+              ' "$monitoring_live_values" >/dev/null
+              wait_ready_pods "app.kubernetes.io/instance=$MONITORING_RELEASE" "Helm-managed monitoring Pods"
+              prometheus_name=$(kubectl -n "$MONITORING_NAMESPACE" get prometheus -o json | \
+                jq -er '.items | select(length == 1) | .[0].metadata.name')
+              alertmanager_name=$(kubectl -n "$MONITORING_NAMESPACE" get alertmanager -o json | \
+                jq -er '.items | select(length == 1) | .[0].metadata.name')
+              wait_ready_pods "prometheus=$prometheus_name" "Prometheus operator workload"
+              wait_ready_pods "alertmanager=$alertmanager_name" "Alertmanager operator workload"
+              kubectl -n "$MONITORING_NAMESPACE" get pvc -o json | \
+                jq -e '.items | length >= 2 and all(.[]; .status.phase == "Bound")' >/dev/null
+              assert_monitoring_namespace_not_exposed
+              helm upgrade --install "$MASTER_RELEASE" "$chart" \
+                --namespace "$MASTER_NAMESPACE" \
+                --rollback-on-failure \
+                --wait \
+                --timeout 15m \
+                --history-max 20 \
+                --set-string dataMode=SHADOW \
+                --set-string runtimeMode=SHADOW \
+                --set adminBackend.replicas=1 \
+                --set adminFrontend.replicas=1 \
+                --set ingress.enabled=false \
+                --set mysql.readOnly=true \
+                --set redis.readOnly=true \
+                --set adminBackend.farmReadOnlyCredential.enabled=true \
+                --set-string "networkPolicy.backendExtraEgress[0].cidr=$FARM_READONLY_CIDR" \
+                --set "networkPolicy.backendExtraEgress[0].ports[0]=$FARM_CONFIG_SERVER_PORT" \
+                --set "networkPolicy.backendExtraEgress[0].ports[1]=$FARM_API_PORT" \
+                --set networkPolicy.backendMonitoringEgress.enabled=true \
+                --set activation.confirmSingleWriter=false \
+                --set-string mysql.expectedReceiptSha256="$MYSQL_RECEIPT_SHA256" \
+                --set-string redis.expectedReceiptSha256="$REDIS_RECEIPT_SHA256" \
+                --set-string provenance.infraSha="$PROPOSED_SHA" \
+                --set-string provenance.backendSha="$BACKEND_SHA" \
+                --set-string provenance.frontendSha="$FRONTEND_SHA" \
+                --set-string adminBackend.image.repository="$BACKEND_REPOSITORY" \
+                --set-string adminBackend.image.digest="$BACKEND_DIGEST" \
+                --set-string adminFrontend.image.repository="$FRONTEND_REPOSITORY" \
+                --set-string adminFrontend.image.digest="$FRONTEND_DIGEST" \
+                --set-string mysql.image.repository="$MYSQL_REPOSITORY" \
+                --set-string mysql.image.digest="$MYSQL_DIGEST" \
+                --set-string redis.image.repository="$REDIS_REPOSITORY" \
+                --set-string redis.image.digest="$REDIS_DIGEST"
+              assert_live_shadow_apps_ready
               assert_namespace_not_exposed
               ;;
             *)
@@ -1064,3 +2491,6 @@ jobs:
 
           test "$(kubectl --request-timeout=20s get --raw=/readyz)" = "ok"
           test "$(kubectl get nodes -o json | jq '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length')" = "1"
+          restore_transaction_open=no
+          shadow_transaction_open=no
+          trap - ERR EXIT HUP INT TERM
