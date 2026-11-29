@@ -281,19 +281,23 @@ cat "$FIXTURE_DIR/$resource"
         self.assertIn('[[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]', source_validation)
         self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', source_validation)
         self.assertIn(
-            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r3"',
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r4"',
             source_validation,
         )
         self.assertIn("github.sha == inputs.reviewed_head_sha", execute)
         self.assertIn("environment: phase8a-master-admin", execute)
         self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"', privileged_boundary)
         self.assertIn(
-            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r3"',
+            'test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r4"',
             privileged_boundary,
         )
         self.assertEqual(
-            self.source.count("refs/heads/phase8a-master-admin-reviewed-r3"),
+            self.source.count("refs/heads/phase8a-master-admin-reviewed-r4"),
             4,
+        )
+        self.assertNotIn(
+            "refs/heads/phase8a-master-admin-reviewed-r3",
+            self.source,
         )
         self.assertNotIn(
             "refs/heads/phase8a-master-admin-reviewed\n",
