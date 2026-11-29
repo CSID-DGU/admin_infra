@@ -14,13 +14,42 @@ permissions:
 jobs:
   workflows:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Phase 5-E1 배포 경계 계약 테스트
         run: python3 -m unittest -v tests/test_phase5e1_workflow_contract.py
       - name: Phase 5-G2B Master Admin 배포 경계 계약 테스트
         run: python3 -m unittest -v tests/test_phase5g2b_master_admin_workflow_contract.py
+      - name: workflow run 블록 추출기 계약 테스트
+        run: python3 -m unittest -v tests/test_extract_workflow_run_blocks.py
       - name: actionlint
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
-          ./actionlint -color
+          # 큰 inline 안전 스크립트에서는 actionlint의 ShellCheck bridge가
+          # 교착될 수 있다. 구조 검사는 actionlint로, shell 검사는 다음
+          # 단계에서 동일 run 블록을 직접 추출해 각각 수행한다.
+          ./actionlint -color -shellcheck=
+      - name: workflow inline shellcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null
+          scripts=$(mktemp -d "$RUNNER_TEMP/workflow-run-scripts.XXXXXXXX")
+          trap 'rm -rf -- "$scripts"' EXIT
+          mapfile -d '' workflows < <(
+            find .github/workflows -maxdepth 1 -type f \
+              \( -name '*.yml' -o -name '*.yaml' \) -print0 | LC_ALL=C sort -z
+          )
+          ((${#workflows[@]} > 0))
+          python3 .github/scripts/extract-workflow-run-blocks.py \
+            --output-dir "$scripts" "${workflows[@]}"
+          mapfile -d '' run_scripts < <(
+            find "$scripts" -maxdepth 1 -type f -name '*-run.sh' -print0 | LC_ALL=C sort -z
+          )
+          ((${#run_scripts[@]} > 0))
+          for run_script in "${run_scripts[@]}"; do
+            shellcheck --norc --external-sources --shell bash \
+              --exclude SC1091,SC2194,SC2050,SC2153,SC2154,SC2157,SC2043 \
+              "$run_script"
+          done

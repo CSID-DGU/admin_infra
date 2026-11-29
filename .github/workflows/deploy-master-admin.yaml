@@ -603,12 +603,10 @@ jobs:
           shadow_quarantine_marker=master-admin-shadow-failure-quarantine
           monitoring_quarantine_marker=master-monitoring-failure-quarantine
           shadow_master_previous_revision=
-          shadow_master_previous_mode=
           shadow_master_safe_established=no
           shadow_master_previous_values="$RUNNER_TEMP/master-admin-shadow-previous-values.json"
           shadow_monitoring_mutation_started=no
           shadow_monitoring_preexisting=no
-          shadow_monitoring_previous_revision=
           shadow_monitoring_previous_values="$RUNNER_TEMP/master-monitoring-shadow-previous-values.json"
           shadow_monitoring_crd_identities="$RUNNER_TEMP/master-monitoring-rendered-crds.txt"
           shadow_monitoring_crd_baseline="$RUNNER_TEMP/master-monitoring-crd-baseline.tsv"
@@ -616,7 +614,6 @@ jobs:
           shadow_monitoring_pvc_baseline="$RUNNER_TEMP/master-monitoring-pvc-baseline.tsv"
           shadow_monitoring_pv_baseline="$RUNNER_TEMP/master-monitoring-pv-baseline.tsv"
           shadow_monitoring_namespace_preexisting=no
-          shadow_monitoring_namespace_uid=
 
           require_secret_key() {
             local secret=$1 key=$2
@@ -943,12 +940,11 @@ jobs:
               --ignore-not-found -o json) || return 1
             if test -n "$namespace_object"; then
               shadow_monitoring_namespace_preexisting=yes
-              shadow_monitoring_namespace_uid=$(jq -er \
+              jq -e \
                 '.metadata.uid | select(type == "string" and length > 0)' \
-                <<<"$namespace_object") || return 1
+                <<<"$namespace_object" >/dev/null || return 1
             else
               shadow_monitoring_namespace_preexisting=no
-              shadow_monitoring_namespace_uid=
             fi
           }
 
@@ -1257,18 +1253,18 @@ jobs:
             ' "$master_status")
             canonical_release_values "$MASTER_RELEASE" "$MASTER_NAMESPACE" \
               "$shadow_master_previous_values"
-            shadow_master_previous_mode=$(jq -er \
+            jq -e \
               '.dataMode | select(. == "RESTORE" or . == "SHADOW")' \
-              "$shadow_master_previous_values")
+              "$shadow_master_previous_values" >/dev/null
 
             if helm status "$MONITORING_RELEASE" --namespace "$MONITORING_NAMESPACE" -o json \
                 >"$monitoring_status" 2>"$monitoring_error"; then
               shadow_monitoring_preexisting=yes
               test "$shadow_monitoring_namespace_preexisting" = yes
-              shadow_monitoring_previous_revision=$(jq -er '
+              jq -e '
                 select(.info.status == "deployed") |
                 .version | select(type == "number" and . >= 1)
-              ' "$monitoring_status")
+              ' "$monitoring_status" >/dev/null
               jq -e --arg version "$MONITORING_CHART_VERSION" '
                 .chart.metadata.name == "kube-prometheus-stack" and
                 .chart.metadata.version == $version
@@ -1317,7 +1313,6 @@ jobs:
               .mysql.expectedReceiptSha256 == $mysql and
               .redis.expectedReceiptSha256 == $redis
             ' "$shadow_master_previous_values" >/dev/null
-            shadow_master_previous_mode=SHADOW
             shadow_master_safe_established=yes
           }
 
@@ -1331,7 +1326,7 @@ jobs:
           }
 
           assert_master_quarantine_safe() {
-            local workloads services pods exposures api_resources resource resource_objects
+            local workloads services pods api_resources resource resource_objects
             local release_selector
             release_selector="app.kubernetes.io/instance=$MASTER_RELEASE"
             workloads="$RUNNER_TEMP/master-admin-quarantine-workloads.json"
