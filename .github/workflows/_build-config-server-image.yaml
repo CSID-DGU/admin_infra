@@ -1,7 +1,7 @@
 name: Build Config Server Image
 
-# FARM/LAB 배포 workflow가 공통으로 쓰는 이미지 준비 경계다. 수동 실행할 수 없고,
-# 호출자가 GitHub-hosted runner에서 해석·검증한 정확한 40자리 소스 SHA만 받는다.
+# FARM/LAB 배포 workflow가 공통으로 쓰는 이미지 준비 경계다. workflow_call과
+# Phase 7-B3 사전 준비 모두 검토된 정확한 40자리 소스 SHA만 받는다.
 on:
   workflow_call:
     inputs:
@@ -21,6 +21,12 @@ on:
         required: true
       DOCKER_PASSWORD:
         required: true
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: "사전 준비할 admin_infra-proposed의 검토된 40자리 commit SHA"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -146,3 +152,11 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "tag=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "CONFIG_SERVER_IMAGE_TAG=$SOURCE_SHA"
+          echo "CONFIG_SERVER_IMAGE_DIGEST=$digest"
+          {
+            echo "### Config Server image 준비 완료"
+            echo
+            echo "- source: \`$SOURCE_SHA\`"
+            echo "- digest: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
