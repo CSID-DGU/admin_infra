@@ -68,6 +68,8 @@ env:
   TEMPLATE_BACKEND_DIGEST: sha256:ce13258eaffa6711ad53cdf393f9e44bf97ef1f8b1718df80c257fb44b92230d
   TEMPLATE_FRONTEND_REPOSITORY: docker.io/dguailab/ailab-frontend-exp
   TEMPLATE_FRONTEND_DIGEST: sha256:a568e66cca84514fdba41762da435d0541939200d19e0b6fc7fb939b0cd30d24
+  BACKEND_IMAGE_REPOSITORY: docker.io/dguailab/admin-prod-master
+  FRONTEND_IMAGE_REPOSITORY: docker.io/dguailab/ailab-frontend-master
   FARM_READONLY_CIDR: 192.168.2.198/32
   FARM_API_PORT: "6443"
   FARM_CONFIG_SERVER_PORT: "30482"
@@ -183,7 +185,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     outputs:
-      repository: ${{ steps.image.outputs.repository }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: 고정된 Admin BE 소스 체크아웃
@@ -212,15 +213,13 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: 이미지 이름 고정
-        id: image
+      - name: Docker Hub 게시 namespace 고정
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         shell: bash
         run: |
           set -euo pipefail
           test "$DOCKER_USERNAME" = "dguailab"
-          echo "repository=$DOCKER_USERNAME/admin-prod-master" >> "$GITHUB_OUTPUT"
 
       - name: 빌더 준비
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -232,7 +231,7 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          tags: ${{ steps.image.outputs.repository }}:${{ needs.source.outputs.backend_sha }}
+          tags: ${{ env.BACKEND_IMAGE_REPOSITORY }}:${{ needs.source.outputs.backend_sha }}
           labels: org.opencontainers.image.revision=${{ needs.source.outputs.backend_sha }}
           cache-from: type=gha,scope=master-admin-backend
           cache-to: type=gha,mode=max,scope=master-admin-backend
@@ -249,7 +248,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
-      repository: ${{ steps.image.outputs.repository }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: 고정된 Admin FE 소스 체크아웃
@@ -281,15 +279,13 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: 이미지 이름 고정
-        id: image
+      - name: Docker Hub 게시 namespace 고정
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         shell: bash
         run: |
           set -euo pipefail
           test "$DOCKER_USERNAME" = "dguailab"
-          echo "repository=$DOCKER_USERNAME/ailab-frontend-master" >> "$GITHUB_OUTPUT"
 
       - name: 빌더 준비
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -301,7 +297,7 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          tags: ${{ steps.image.outputs.repository }}:${{ needs.source.outputs.frontend_sha }}
+          tags: ${{ env.FRONTEND_IMAGE_REPOSITORY }}:${{ needs.source.outputs.frontend_sha }}
           labels: org.opencontainers.image.revision=${{ needs.source.outputs.frontend_sha }}
           cache-from: type=gha,scope=master-admin-frontend
           cache-to: type=gha,mode=max,scope=master-admin-frontend
@@ -588,9 +584,9 @@ jobs:
           PROPOSED_SHA: ${{ needs.source.outputs.proposed_sha }}
           FRONTEND_SHA: ${{ needs.source.outputs.frontend_sha }}
           BACKEND_SHA: ${{ needs.source.outputs.backend_sha }}
-          FRONTEND_REPOSITORY: ${{ needs.frontend-image.outputs.repository }}
+          FRONTEND_REPOSITORY: ${{ env.FRONTEND_IMAGE_REPOSITORY }}
           FRONTEND_DIGEST: ${{ needs.frontend-image.outputs.digest }}
-          BACKEND_REPOSITORY: ${{ needs.backend-image.outputs.repository }}
+          BACKEND_REPOSITORY: ${{ env.BACKEND_IMAGE_REPOSITORY }}
           BACKEND_DIGEST: ${{ needs.backend-image.outputs.digest }}
           KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
         shell: bash

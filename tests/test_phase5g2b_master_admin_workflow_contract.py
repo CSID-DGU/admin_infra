@@ -375,6 +375,42 @@ cat "$FIXTURE_DIR/$resource"
         self.assertIn("./gradlew build", self.source)
         self.assertIn("org.opencontainers.image.revision=", self.source)
 
+    def test_image_repositories_are_fixed_and_never_secret_derived_job_outputs(self):
+        self.assertIn(
+            "BACKEND_IMAGE_REPOSITORY: docker.io/dguailab/admin-prod-master",
+            self.source,
+        )
+        self.assertIn(
+            "FRONTEND_IMAGE_REPOSITORY: docker.io/dguailab/ailab-frontend-master",
+            self.source,
+        )
+        for job, next_job, repository in (
+            ("backend-image", "frontend-image", "BACKEND_IMAGE_REPOSITORY"),
+            ("frontend-image", "execute", "FRONTEND_IMAGE_REPOSITORY"),
+        ):
+            with self.subTest(job=job):
+                block = self.source.split(f"\n  {job}:\n", 1)[1].split(
+                    f"\n  {next_job}:\n", 1
+                )[0]
+                outputs = block.split("    outputs:\n", 1)[1].split(
+                    "    steps:\n", 1
+                )[0]
+                self.assertNotIn("repository:", outputs)
+                self.assertIn(f"tags: ${{{{ env.{repository} }}}}", block)
+                self.assertIn('test "$DOCKER_USERNAME" = "dguailab"', block)
+                self.assertNotIn("steps.image.outputs.repository", block)
+                self.assertNotIn('echo "repository=$DOCKER_USERNAME', block)
+
+        execute = self.source.split("\n  execute:\n", 1)[1]
+        self.assertIn(
+            "BACKEND_REPOSITORY: ${{ env.BACKEND_IMAGE_REPOSITORY }}", execute
+        )
+        self.assertIn(
+            "FRONTEND_REPOSITORY: ${{ env.FRONTEND_IMAGE_REPOSITORY }}", execute
+        )
+        self.assertNotIn("needs.backend-image.outputs.repository", execute)
+        self.assertNotIn("needs.frontend-image.outputs.repository", execute)
+
     def test_exact_master_runner_kubeconfig_and_current_workflow_are_pinned(self):
         execute = self.source.split("  execute:", 1)[1]
         self.assertIn("group: provi-master-deploy", execute)
