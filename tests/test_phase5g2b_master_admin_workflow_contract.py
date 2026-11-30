@@ -13,7 +13,7 @@ RULES_VALIDATOR = ROOT / ".github" / "scripts" / "phase5g2b-reader-effective-rul
 MONITORING_VALIDATOR = ROOT / ".github" / "scripts" / "phase5g2b-monitoring-render-validator.sh"
 MONITORING_IMAGE_PINS = ROOT / ".github" / "config" / "master-monitoring-image-pins.yaml"
 
-PROPOSED_SHA = "a96eca2bedfce6d0f1e8e4d0169776b301a344c1"
+PROPOSED_SHA = "ff1e93176f136da74b9c26ad493e2ae50ad3e584"
 FRONTEND_SHA = "bb1c5f80c9313619d7897c3a25a96032d2b2f6e4"
 BACKEND_SHA = "d9be83b8fe699ba034fa5b3d5f50ce945d61c980"
 
