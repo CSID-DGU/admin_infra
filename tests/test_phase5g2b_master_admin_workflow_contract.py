@@ -18,6 +18,34 @@ FRONTEND_SHA = "bb1c5f80c9313619d7897c3a25a96032d2b2f6e4"
 BACKEND_SHA = "d9be83b8fe699ba034fa5b3d5f50ce945d61c980"
 
 MONITORING_RENDER_FIXTURE = """---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: alertmanagers.monitoring.coreos.com
+spec:
+  group: monitoring.coreos.com
+  names:
+    kind: Alertmanager
+    plural: alertmanagers
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                hostPort:
+                  type: integer
+                hostNetwork:
+                  type: boolean
+                image:
+                  type: string
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -1031,6 +1059,7 @@ printf '%s\n' "$maps_path"
         validator = MONITORING_VALIDATOR.read_text()
         self.assertNotIn("kubectl", validator)
         self.assertNotIn("jq", validator)
+        self.assertIn("CustomResourceDefinition)", validator)
         self.assertTrue(self.monitoring_validator_accepts(MONITORING_RENDER_FIXTURE))
         unsafe_variants = {
             "nodeport": MONITORING_RENDER_FIXTURE.replace(

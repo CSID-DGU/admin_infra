@@ -67,6 +67,13 @@ while IFS= read -r manifest; do
     }
   ' "${manifest}")
   case "${kind}" in
+    CustomResourceDefinition)
+      # CRD OpenAPI schemas describe fields such as `hostPort`, `hostNetwork`,
+      # and `image`; they are not runtime workloads or image references.  The
+      # chart archive checksum pins the CRD bytes, while live workload checks
+      # below and in the deployment workflow enforce the exposure boundary.
+      continue
+      ;;
     Service)
       [[ -n "${name}" ]] || { printf 'monitoring Service has no root metadata.name\n' >&2; exit 1; }
       if grep -Eq '^  type:[[:space:]]*"?(NodePort|LoadBalancer|ExternalName)"?[[:space:]]*$' "${manifest}"; then
