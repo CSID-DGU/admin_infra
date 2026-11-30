@@ -81,12 +81,15 @@ class Phase5E1WorkflowContractTests(unittest.TestCase):
 
     def test_image_builder_seals_source_identity_and_registry_digest(self):
         source = (WORKFLOWS / "_build-config-server-image.yaml").read_text()
+        self.assertIn("workflow_dispatch:", source)
+        self.assertIn('description: "사전 준비할 admin_infra-proposed의 검토된 40자리 commit SHA"', source)
         self.assertIn("org.opencontainers.image.revision=${{ steps.source.outputs.sha }}", source)
         self.assertIn('test "$DOCKER_USERNAME" = "dguailab"', source)
         self.assertIn('[[ "$candidate" =~ ^sha256:[0-9a-f]{64}$ ]]', source)
         self.assertIn('[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]', source)
         self.assertIn('echo "tag=$SOURCE_SHA" >> "$GITHUB_OUTPUT"', source)
         self.assertIn('echo "digest=$digest" >> "$GITHUB_OUTPUT"', source)
+        self.assertIn('echo "CONFIG_SERVER_IMAGE_DIGEST=$digest"', source)
 
     def test_farm_upgrade_requires_the_exact_lab_deployed_image_digest(self):
         farm = (WORKFLOWS / "deploy-farm-config-server.yaml").read_text()
@@ -118,7 +121,9 @@ class Phase5E1WorkflowContractTests(unittest.TestCase):
             farm.index("  image_contract:"),
             farm.index("      group: provi-farm-mgmt-deploy"),
         )
-        self.assertNotIn("expected_image_digest:", lab)
+        self.assertIn("expected_image_digest:", lab)
+        self.assertIn("EXPECTED_IMAGE_DIGEST: ${{ inputs.expected_image_digest }}", lab)
+        self.assertIn('test "$IMAGE_DIGEST" = "$EXPECTED_IMAGE_DIGEST"', lab)
         self.assertIn("FARM 승격용 LAB 성공 digest 기록", lab)
         self.assertIn('echo "LAB_DEPLOYED_IMAGE_DIGEST=$IMAGE_DIGEST"', lab)
         self.assertIn(
