@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           [[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"
-          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r6"
+          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r7"
           case "$ACTION" in
             probe|restore)
               test -z "$MYSQL_RECEIPT_SHA256"
@@ -358,7 +358,7 @@ jobs:
           set -euo pipefail
           [[ "$REVIEWED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$REVIEWED_HEAD_SHA"
-          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r6"
+          test "$GITHUB_REF" = "refs/heads/phase8a-master-admin-reviewed-r7"
           test "$(hostname)" = "CSID-DGU-Desktop"
           test "$(id -un)" = "svmanager"
           test -r "$KUBECONFIG"
@@ -1017,7 +1017,7 @@ jobs:
               .github/workflows/deploy-master-admin.yaml
             test "$(attestation_value "$intent" reviewed_workflow_sha256)" = "$workflow_sha"
             test "$(attestation_value "$intent" reviewed_ref)" = \
-              refs/heads/phase8a-master-admin-reviewed-r6
+              refs/heads/phase8a-master-admin-reviewed-r7
             test "$(attestation_value "$intent" reviewed_head_sha)" = "$GITHUB_SHA"
             test "$(attestation_value "$intent" mysql_receipt_sha256)" = \
               "$MYSQL_RECEIPT_SHA256"
@@ -1068,7 +1068,7 @@ jobs:
             test "$(attestation_value "$run_attestation" reviewed_workflow_sha256)" = \
               "$workflow_sha"
             test "$(attestation_value "$run_attestation" reviewed_ref)" = \
-              refs/heads/phase8a-master-admin-reviewed-r6
+              refs/heads/phase8a-master-admin-reviewed-r7
             test "$(attestation_value "$run_attestation" reviewed_head_sha)" = "$GITHUB_SHA"
 
             run_executor_marker=$(attestation_value "$run_attestation" executor_setup_marker)
