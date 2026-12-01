@@ -334,19 +334,33 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         decision = self.workflow.split("desired_backend_digest=$BACKEND_DIGEST", 1)[1]
         decision = decision.split('if [[ "$ACTION" == adopt ]]; then', 1)[1]
         adopt_branch, deploy_branch = decision.split("          else\n", 1)
-        backend_equality = 'test "$live_backend_sha" = "${{ inputs.backend_sha }}"'
-        frontend_equality = 'test "$live_frontend_sha" = "${{ inputs.frontend_sha }}"'
+        backend_equality = 'test "$live_backend_sha" = "$BACKEND_SHA"'
+        frontend_equality = 'test "$live_frontend_sha" = "$FRONTEND_SHA"'
         self.assertIn(backend_equality, adopt_branch)
         self.assertIn(frontend_equality, adopt_branch)
         self.assertNotIn(backend_equality, deploy_branch)
         self.assertNotIn(frontend_equality, deploy_branch)
         self.assertIn(".provenance.backendSha == $backendSha", deploy_branch)
         self.assertIn(".provenance.frontendSha == $frontendSha", deploy_branch)
-        self.assertIn('--set-string "provenance.backendSha=${{ inputs.backend_sha }}"', deploy_branch)
-        self.assertIn('--set-string "provenance.frontendSha=${{ inputs.frontend_sha }}"', deploy_branch)
+        self.assertIn('--set-string "provenance.backendSha=$BACKEND_SHA"', deploy_branch)
+        self.assertIn('--set-string "provenance.frontendSha=$FRONTEND_SHA"', deploy_branch)
         old_live_sha = "1" * 40
         new_input_sha = "2" * 40
         self.assertNotEqual(old_live_sha, new_input_sha)
+
+    def test_large_atomic_update_script_has_no_inline_github_expressions(self):
+        update = self.workflow.split("      - name: ACTIVE release 원자적 갱신", 1)[1]
+        update = update.split("      - name: ", 1)[0]
+        run_script = update.split("        run: |", 1)[1]
+        self.assertNotIn("${{", run_script)
+        for name, input_name in (
+            ("CHART_SHA", "chart_sha"),
+            ("BACKEND_SHA", "backend_sha"),
+            ("FRONTEND_SHA", "frontend_sha"),
+        ):
+            self.assertIn(
+                f"          {name}: ${{{{ inputs.{input_name} }}}}", update
+            )
 
     def test_only_reviewed_orphan_policy_can_be_uid_precondition_deleted(self):
         self.assertEqual(self.workflow.count("kubectl delete --raw="), 1)

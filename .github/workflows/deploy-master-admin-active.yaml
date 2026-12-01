@@ -707,6 +707,9 @@ jobs:
           KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
           BACKEND_DIGEST: ${{ needs.backend-image.outputs.digest }}
           FRONTEND_DIGEST: ${{ needs.frontend-image.outputs.digest }}
+          CHART_SHA: ${{ inputs.chart_sha }}
+          BACKEND_SHA: ${{ inputs.backend_sha }}
+          FRONTEND_SHA: ${{ inputs.frontend_sha }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -772,8 +775,8 @@ jobs:
               "$ADOPT_SOURCE_VALUES_SHA256"
             test "$(sha256sum "$RUNNER_TEMP/master-admin-manifest-before.yaml" | awk '{print $1}')" = \
               "$ADOPT_SOURCE_MANIFEST_SHA256"
-            test "$live_backend_sha" = "${{ inputs.backend_sha }}"
-            test "$live_frontend_sha" = "${{ inputs.frontend_sha }}"
+            test "$live_backend_sha" = "$BACKEND_SHA"
+            test "$live_frontend_sha" = "$FRONTEND_SHA"
             jq -e '
               .dataMode == "ACTIVE" and .runtimeMode == "ACTIVE" and
               .adminBackend.applicationSecretName == "master-admin-be-config-active" and
@@ -1118,9 +1121,9 @@ jobs:
             upgrade "$MASTER_RELEASE" "$chart"
             --namespace "$MASTER_NAMESPACE"
             --values "$values"
-            --set-string "provenance.infraSha=${{ inputs.chart_sha }}"
-            --set-string "provenance.backendSha=${{ inputs.backend_sha }}"
-            --set-string "provenance.frontendSha=${{ inputs.frontend_sha }}"
+            --set-string "provenance.infraSha=$CHART_SHA"
+            --set-string "provenance.backendSha=$BACKEND_SHA"
+            --set-string "provenance.frontendSha=$FRONTEND_SHA"
             --set-string "adminBackend.image.digest=$desired_backend_digest"
             --set-string "adminFrontend.image.digest=$desired_frontend_digest"
             --wait --timeout 15m --history-max 20
@@ -1199,8 +1202,8 @@ jobs:
           test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="farm-readonly-kubeconfig")].mountPath}')" = /etc/provi/kubeconfigs/farm-readonly.yaml
           test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.volumes[?(@.name=="lab-readonly-kubeconfig")].secret.secretName}')" = "$LAB_READONLY_SECRET"
           test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="lab-readonly-kubeconfig")].mountPath}')" = /etc/provi/kubeconfigs/lab-readonly.yaml
-          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/backend-sha}')" = "${{ inputs.backend_sha }}"
-          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/frontend-sha}')" = "${{ inputs.frontend_sha }}"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/backend-sha}')" = "$BACKEND_SHA"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/frontend-sha}')" = "$FRONTEND_SHA"
           test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$BACKEND_REPOSITORY@$desired_backend_digest"
           test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$FRONTEND_REPOSITORY@$desired_frontend_digest"
           test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.lab-readonly-credential-enabled}')" = true
