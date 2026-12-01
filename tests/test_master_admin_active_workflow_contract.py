@@ -247,6 +247,33 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         self.assertIn('{op:"add",path:"/metadata/annotations"', self.workflow)
         self.assertIn('{op:"add",path:"/binaryData"', self.workflow)
 
+    def test_runtime_comparison_uses_the_revision_of_the_ready_owned_replicaset(self):
+        formatter = WORKFLOW.parents[1] / "scripts/master-admin-controller-revisions.jq"
+        revision = "deployment.kubernetes.io/revision"
+        desired = [{"kind": "Deployment", "metadata": {"name": "frontend", "annotations": {"other": "keep"}},
+                    "body": {"spec": {"replicas": 1}}}]
+        live = {"metadata": {"name": "frontend", "uid": "uid1", "annotations": {revision: "99"}},
+                "spec": {"replicas": 1}}
+        def replicaset(uid, ready, number):
+            return {"metadata": {"annotations": {revision: number}, "ownerReferences": [
+                {"kind": "Deployment", "controller": True, "uid": uid}]},
+                "spec": {"replicas": 1}, "status": {"readyReplicas": ready}}
+
+        def expected(sets):
+            return subprocess.run(["jq", "--argjson", "deployments", json.dumps([{"items": [live]}]),
+                                   "--argjson", "replicasets", json.dumps([{"items": sets}]), "-f", str(formatter)],
+                                  input=json.dumps(desired), text=True, capture_output=True)
+
+        current = replicaset("uid1", 1, "12")
+        discarded = [replicaset("uid2", 1, "99"), replicaset("uid1", 0, "11")]
+        result = expected([current, *discarded])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        derived = json.loads(result.stdout)
+        self.assertEqual(derived[0]["metadata"]["annotations"].pop(revision), "12")
+        self.assertEqual(derived, desired)
+        self.assertNotEqual(expected(discarded).returncode, 0)
+        self.assertNotEqual(expected([current, current]).returncode, 0)
+
     def test_one_time_adoption_is_explicit_and_stale_revision_is_not_a_normal_target(self):
         self.assertIn("options: [probe, adopt, deploy]", self.workflow)
         self.assertIn('if [[ "$ACTION" == adopt ]]', self.workflow)
@@ -307,7 +334,7 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
             "master-admin-pure-replace-rendered.json",
             "master-admin-app-desired-runtime.json",
             "master-admin-app-live-runtime.json",
-            'cmp -s "$RUNNER_TEMP/master-admin-app-desired-runtime.json"',
+            'cmp -s "$RUNNER_TEMP/master-admin-app-expected-runtime.json"',
         ):
             self.assertIn(literal, self.workflow)
         self.assertIn('"meta.helm.sh/release-name":$release', self.workflow)

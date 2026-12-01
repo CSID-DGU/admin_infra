@@ -1247,7 +1247,15 @@ jobs:
               sort_by(.kind,.metadata.namespace,.metadata.name)
           ' "$RUNNER_TEMP/master-admin-app-live-objects.json" \
             > "$RUNNER_TEMP/master-admin-app-live-runtime.json"
-          cmp -s "$RUNNER_TEMP/master-admin-app-desired-runtime.json" \
+          kubectl -n "$MASTER_NAMESPACE" get replicasets \
+            -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' \
+            -o json > "$RUNNER_TEMP/master-admin-replicasets.json"
+          jq -cS --slurpfile deployments "$RUNNER_TEMP/master-admin-app-live-deployments.json" \
+            --slurpfile replicasets "$RUNNER_TEMP/master-admin-replicasets.json" \
+            -f workflow-source/.github/scripts/master-admin-controller-revisions.jq \
+            "$RUNNER_TEMP/master-admin-app-desired-runtime.json" \
+            > "$RUNNER_TEMP/master-admin-app-expected-runtime.json"
+          cmp -s "$RUNNER_TEMP/master-admin-app-expected-runtime.json" \
             "$RUNNER_TEMP/master-admin-app-live-runtime.json"
           frontend_policy=$(kubectl -n "$MASTER_NAMESPACE" get networkpolicy master-admin-frontend -o json)
           jq -e '
