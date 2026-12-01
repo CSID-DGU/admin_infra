@@ -1,0 +1,158 @@
+# Master Admin ACTIVE의 비밀값 없는 선언 정본이다.
+#
+# 애플리케이션/DB Secret은 이 파일이나 Helm release에 넣지 않는다. 이 파일은
+# 이미 별도로 생성되어 immutable 검증을 통과한 Secret의 이름만 참조한다.
+# 이미지와 provenance는 현재 운영 기준선이며, deploy-master-admin-active workflow가
+# 승인된 소스 커밋으로 새 이미지를 만들 때 해당 세 필드만 정확한 값으로 덮어쓴다.
+
+dataMode: ACTIVE
+runtimeMode: ACTIVE
+
+activation:
+  confirmSingleWriter: true
+
+provenance:
+  infraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584
+  # 애플리케이션 chart revision을 갱신해도 MySQL/Redis Pod template은 현재
+  # 검증된 provenance를 유지한다. 이 값은 별도 데이터스토어 변경 때만 바꾼다.
+  datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584
+  backendSha: 64af7da39a4673b6ee76dff55392ab9f3d1393d7
+  frontendSha: fd41382d38588f863fc8ff3e9b482080f835c4ed
+
+adminBackend:
+  replicas: 1
+  service:
+    type: NodePort
+    nodePort: 31083
+    externalTrafficPolicy: Local
+  prometheusBaseUrl: http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090
+  image:
+    repository: docker.io/dguailab/admin-prod-master
+    digest: sha256:dfcc03ecb5c2c067e87c275ce236a6855bf1c5931359fd0e0ea1045249238a9d
+    pullPolicy: IfNotPresent
+  applicationSecretName: master-admin-be-config-active-lab-slack-v3
+  farmReadOnlyCredential:
+    enabled: true
+    secretName: master-admin-farm-readonly
+    key: kubeconfig
+    mountPath: /etc/provi/kubeconfigs/farm-readonly.yaml
+  labReadOnlyCredential:
+    enabled: true
+    secretName: master-admin-lab-readonly
+    key: kubeconfig
+    mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+      ephemeralStorage: 1Gi
+    limits:
+      memory: 1Gi
+
+adminFrontend:
+  replicas: 1
+  image:
+    repository: docker.io/dguailab/ailab-frontend-master
+    digest: sha256:39240ab2971a2582513888fa52388034446a43e02cec1acad5c5c12aa757489d
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeralStorage: 256Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+database:
+  secretName: master-admin-database
+  name: web_admin
+  keys:
+    mysqlRootPassword: mysql-root-password
+    mysqlUsername: mysql-username
+    mysqlPassword: mysql-password
+    redisPassword: redis-password
+
+mysql:
+  image:
+    repository: docker.io/library/mysql
+    digest: sha256:a532724022429812ec797c285c1b540a644c15e248579c6bfdf12a8fbaab4964
+    pullPolicy: IfNotPresent
+  readOnly: false
+  expectedReceiptSha256: 367596f91db54d18c0e18b13505fcb8c89009ab556d4052c24c73901aebf8a36
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+      ephemeralStorage: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+redis:
+  image:
+    repository: docker.io/library/redis
+    digest: sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf
+    pullPolicy: IfNotPresent
+  readOnly: false
+  expectedReceiptSha256: 7af0daf322a6fffc4b8877dddc2d9bd039c7c69d4183e40a6ef67e1c51dd1664
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeralStorage: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+storage:
+  mysql:
+    size: 100Gi
+  redis:
+    size: 10Gi
+  backup:
+    size: 100Gi
+
+ingress:
+  enabled: true
+  className: nginx-master
+  host: ""
+  allowHostless: true
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""
+
+networkPolicy:
+  enabled: true
+  ingressController:
+    namespaceSelector:
+      kubernetes.io/metadata.name: ingress-nginx
+    podSelector:
+      app.kubernetes.io/component: controller
+  backendLabIngress:
+    enabled: true
+    cidrs:
+      - 10.240.0.0/16
+      - 192.168.1.198/32
+      - 192.168.1.199/32
+  backendExtraEgress:
+    - cidr: 192.168.2.198/32
+      ports: [30482, 6443]
+    - cidr: 192.168.1.198/32
+      ports: [30082, 6443]
+  backendMonitoringEgress:
+    enabled: true
+    namespace: provi-monitoring
+    prometheusLabel: master-monitoring-prometheus
+    port: 9090
+  backendExternalEgress:
+    enabled: true
+    cidr: 0.0.0.0/0
+    except:
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+    ports: [443, 587]

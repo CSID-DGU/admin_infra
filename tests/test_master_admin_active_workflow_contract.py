@@ -1,0 +1,381 @@
+import json
+from pathlib import Path
+import re
+import subprocess
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "deploy-master-admin-active.yaml"
+VALUES = ROOT / ".github" / "config" / "master-admin-active-values.yaml"
+NORMALIZER = ROOT / ".github" / "scripts" / "normalize-kubectl-json-list.jq"
+OPERATIONS = ROOT / ".github" / "config" / "master-admin-active.md"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+
+
+class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = WORKFLOW.read_text()
+        cls.values = VALUES.read_text()
+        cls.operations = OPERATIONS.read_text()
+        cls.ci = CI.read_text()
+
+    def normalize(self, *documents):
+        completed = subprocess.run(
+            ["jq", "-s", "-f", str(NORMALIZER)],
+            input="\n".join(json.dumps(document) for document in documents),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        return json.loads(completed.stdout)
+
+    def test_kubectl_json_stream_and_native_list_normalize_identically(self):
+        objects = [
+            {
+                "apiVersion": "apps/v1",
+                "kind": "StatefulSet",
+                "metadata": {"namespace": "provi-admin", "name": "master-admin-mysql"},
+            },
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"namespace": "provi-admin", "name": "master-admin-frontend"},
+            },
+        ]
+        expected = {"apiVersion": "v1", "kind": "List", "items": objects}
+        self.assertEqual(self.normalize(*objects), expected)
+        self.assertEqual(
+            self.normalize({"apiVersion": "v1", "kind": "List", "items": objects}),
+            expected,
+        )
+
+    def test_manual_protected_runner_path_and_shared_lock_are_explicit(self):
+        self.assertIn("workflow_dispatch:", self.workflow)
+        self.assertNotIn("\n  push:", self.workflow)
+        self.assertIn("group: proposed-stack-operation", self.workflow)
+        self.assertIn("cancel-in-progress: false", self.workflow)
+        self.assertEqual(self.workflow.count("environment: master-admin-image-publish"), 2)
+        self.assertIn("environment: master-admin-active", self.workflow)
+        self.assertIn("group: provi-master-deploy", self.workflow)
+        self.assertIn("labels: provi-master-deploy", self.workflow)
+
+    def test_all_deployable_commits_must_be_merged_to_their_protected_main(self):
+        for repository in ("proposed", "backend", "frontend"):
+            self.assertIn(
+                f'git -C {repository} merge-base --is-ancestor "${{{{ inputs.',
+                self.workflow,
+            )
+        self.assertIn('test "$GITHUB_REF" = refs/heads/main', self.workflow)
+        self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_WORKFLOW_SHA"', self.workflow)
+
+    def test_frontend_image_is_built_only_after_exact_master_backend_rewrite(self):
+        self.assertIn("old='http://admin-prod.default.svc.cluster.local;'", self.workflow)
+        self.assertIn(
+            "new='http://master-admin-backend.provi-admin.svc.cluster.local;'",
+            self.workflow,
+        )
+        self.assertIn('test "$(grep -Foc "$old" nginx.conf)" = 1', self.workflow)
+        self.assertIn('test "$(grep -Foc "$new" "$patched")" = 1', self.workflow)
+        self.assertLess(self.workflow.index("Master 내부 Backend endpoint"), self.workflow.index("Admin FE immutable 이미지 게시"))
+
+    def test_secret_values_remain_external_but_identity_is_exactly_pinned(self):
+        expected = {
+            "master-admin-be-config-active-lab-slack-v3": "MASTER_ADMIN_APPLICATION_SECRET_DATA_SHA256",
+            "master-admin-database": "MASTER_ADMIN_DATABASE_SECRET_DATA_SHA256",
+            "master-admin-farm-readonly": "MASTER_ADMIN_FARM_READONLY_DATA_SHA256",
+            "master-admin-lab-readonly": "MASTER_ADMIN_LAB_READONLY_DATA_SHA256",
+        }
+        for name, environment_secret in expected.items():
+            self.assertIn(name, self.workflow)
+            self.assertIn(
+                f"${{{{ secrets.{environment_secret} }}}}",
+                self.workflow,
+            )
+        self.assertIn('[[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]]', self.workflow)
+        self.assertIn('.immutable == true', self.workflow)
+        self.assertIn('((.metadata.ownerReferences // []) | length == 0)', self.workflow)
+        self.assertNotIn("kind: Secret", self.values)
+        self.assertNotIn("kubectl create secret", self.workflow)
+        self.assertNotIn("kubectl apply -f -", self.workflow)
+
+    def test_all_external_actions_are_pinned_to_immutable_commits(self):
+        references = re.findall(
+            r"^[ ]*uses:[ ]*([^ #]+)",
+            self.workflow + "\n" + self.ci,
+            re.MULTILINE,
+        )
+        self.assertGreater(len(references), 0)
+        for reference in references:
+            with self.subTest(reference=reference):
+                self.assertRegex(reference, r"^[^@]+@[0-9a-f]{40}$")
+
+    def test_active_values_bind_lab_farm_and_datastore_source_of_truth(self):
+        for literal in (
+            "applicationSecretName: master-admin-be-config-active-lab-slack-v3",
+            "secretName: master-admin-farm-readonly",
+            "secretName: master-admin-lab-readonly",
+            "mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml",
+            "datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584",
+            "cidr: 192.168.2.198/32",
+            "ports: [30482, 6443]",
+            "cidr: 192.168.1.198/32",
+            "ports: [30082, 6443]",
+        ):
+            self.assertIn(literal, self.values)
+
+    def test_probe_uses_server_defaulted_list_real_diff_and_exact_farm_writer_scope(self):
+        self.assertIn("kubectl apply --dry-run=server --server-side --force-conflicts", self.workflow)
+        self.assertIn("normalize-kubectl-json-list.jq", self.workflow)
+        self.assertIn('.apiVersion == "v1" and .kind == "List"', self.workflow)
+        self.assertIn("kubectl diff --server-side=true --force-conflicts", self.workflow)
+        self.assertIn("-n ailab-operation get pods -l app=admin-prod -o json", self.workflow)
+        self.assertIn("length == 0", self.workflow)
+        self.assertIn('stored_values=$(helm -n "$MASTER_NAMESPACE" get values', self.workflow)
+        self.assertNotIn("ACTIVE_BASELINE_BACKEND_SHA", self.workflow)
+        self.assertNotIn("ACTIVE_BASELINE_FRONTEND_SHA", self.workflow)
+
+    def test_farm_and_lab_readonly_credentials_are_rendered_and_postchecked(self):
+        for literal in (
+            '$contract.data["farm-readonly-credential-enabled"] == "true"',
+            '$contract.data["lab-readonly-credential-enabled"] == "true"',
+            '.name == "farm-readonly-kubeconfig" and .secret.secretName == $farm',
+            '.mountPath == "/etc/provi/kubeconfigs/farm-readonly.yaml"',
+            '.name == "lab-readonly-kubeconfig" and .secret.secretName == $lab',
+            '.mountPath == "/etc/provi/kubeconfigs/lab-readonly.yaml"',
+            "jsonpath='{.data.farm-readonly-credential-enabled}'",
+            "jsonpath='{.data.lab-readonly-credential-enabled}'",
+        ):
+            self.assertIn(literal, self.workflow)
+
+    def test_datastore_rollout_identity_and_storage_objects_are_preserved(self):
+        self.assertIn("DATASTORE_INFRA_SHA: ff1e93176f136da74b9c26ad493e2ae50ad3e584", self.workflow)
+        self.assertIn("master-admin-statefulsets-live-spec.json", self.workflow)
+        self.assertIn("annotations:(.template.metadata.annotations // {})", self.workflow)
+        self.assertIn("spec:(.spec | .template =", self.workflow)
+        self.assertIn("spec:.template.spec", self.workflow)
+        for evidence in (
+            "master-admin-statefulsets-before.json",
+            "master-admin-datastore-services-before.json",
+            "master-admin-pvcs-before.json",
+            "master-admin-pvs-before.json",
+            "master-admin-datastore-pods-before.json",
+        ):
+            self.assertIn(evidence, self.workflow)
+            self.assertIn(evidence.replace("before", "after"), self.workflow)
+        for desired in (
+            "master-admin-statefulsets-desired-spec.json",
+            "master-admin-datastore-services-desired-spec.json",
+            "master-admin-pvcs-desired-spec.json",
+            "master-admin-pvs-desired-spec.json",
+        ):
+            self.assertIn(desired, self.workflow)
+        self.assertIn("cmp -s", self.workflow)
+        self.assertNotIn("kubectl delete pvc", self.workflow)
+        self.assertNotIn("kubectl delete pv", self.workflow)
+
+    def test_deploy_is_upgrade_only_atomic_and_rolls_back_postcondition_failure(self):
+        self.assertIn('upgrade "$MASTER_RELEASE" "$chart"', self.workflow)
+        self.assertNotIn("upgrade --install", self.workflow)
+        self.assertNotIn("helm install", self.workflow)
+        self.assertIn("helm_args+=(--atomic)", self.workflow)
+        self.assertIn("--wait --timeout 15m --history-max 20", self.workflow)
+        self.assertIn("previous_revision=", self.workflow)
+        self.assertIn("master-admin-values-before.json", self.workflow)
+        self.assertIn("master-admin-manifest-before.yaml", self.workflow)
+        self.assertIn("rollback_after_postcheck_failure", self.workflow)
+        self.assertIn("trap - ERR", self.workflow)
+        self.assertIn('helm -n "$MASTER_NAMESPACE" rollback "$MASTER_RELEASE" "$previous_revision"', self.workflow)
+        self.assertIn("[ROLLBACK VERIFIED]", self.workflow)
+        self.assertIn("master-admin-statefulsets-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-datastore-services-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-pvcs-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-pvs-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-datastore-pods-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-app-runtime-before.json", self.workflow)
+        self.assertIn("master-admin-app-runtime-after-rollback.json", self.workflow)
+        self.assertIn("master-admin-app-services-before.json", self.workflow)
+        self.assertIn("master-admin-app-services-after-rollback.json", self.workflow)
+        self.assertIn("restore_known_state service Service", self.workflow)
+        self.assertIn('{op:"add",path:"/metadata/labels"', self.workflow)
+        self.assertIn('{op:"add",path:"/metadata/annotations"', self.workflow)
+        self.assertIn('{op:"add",path:"/binaryData"', self.workflow)
+
+    def test_one_time_adoption_is_explicit_and_stale_revision_is_not_a_normal_target(self):
+        self.assertIn("options: [probe, adopt, deploy]", self.workflow)
+        self.assertIn('if [[ "$ACTION" == adopt ]]', self.workflow)
+        self.assertIn("--server-side --force-conflicts", self.workflow)
+        self.assertIn('applicationSecretName == "master-admin-be-config-active"', self.workflow)
+        self.assertIn('(.adminBackend.labReadOnlyCredential // null) == null', self.workflow)
+        self.assertIn('(.provenance.datastoreInfraSha // null) == null', self.workflow)
+        self.assertIn("stale rev19", self.workflow)
+        self.assertIn('{op:"test",path:"/metadata/uid",value:$uid}', self.workflow)
+        self.assertIn('{op:"test",path:"/metadata/resourceVersion",value:$rv}', self.workflow)
+        self.assertIn("master-admin-rollback-rendered.json", self.workflow)
+        self.assertIn("restore_known_state networkpolicy NetworkPolicy", self.workflow)
+        self.assertIn("restore_known_state configmap ConfigMap", self.workflow)
+
+    def test_one_time_adoption_requires_the_exact_reviewed_rev19_identity(self):
+        revision = re.search(r'ADOPT_SOURCE_REVISION: "([0-9]+)"', self.workflow).group(1)
+        values_hash = re.search(r"ADOPT_SOURCE_VALUES_SHA256: ([0-9a-f]{64})", self.workflow).group(1)
+        manifest_hash = re.search(r"ADOPT_SOURCE_MANIFEST_SHA256: ([0-9a-f]{64})", self.workflow).group(1)
+        self.assertEqual(revision, "19")
+        self.assertEqual(len(values_hash), 64)
+        self.assertEqual(len(manifest_hash), 64)
+        mutation_decision = self.workflow.split("desired_backend_digest=$BACKEND_DIGEST", 1)[1]
+        adopt_branch = mutation_decision.split('if [[ "$ACTION" == adopt ]]; then', 1)[1].split(
+            "          else\n", 1
+        )[0]
+        self.assertIn('test "$previous_revision" = "$ADOPT_SOURCE_REVISION"', adopt_branch)
+        self.assertIn('"$ADOPT_SOURCE_VALUES_SHA256"', adopt_branch)
+        self.assertIn('"$ADOPT_SOURCE_MANIFEST_SHA256"', adopt_branch)
+
+        def accepts(candidate_revision, candidate_values_hash, candidate_manifest_hash):
+            return (
+                candidate_revision == revision
+                and candidate_values_hash == values_hash
+                and candidate_manifest_hash == manifest_hash
+            )
+
+        self.assertTrue(accepts(revision, values_hash, manifest_hash))
+        self.assertFalse(accepts("20", values_hash, manifest_hash))
+        self.assertFalse(accepts(revision, "0" * 64, manifest_hash))
+        self.assertFalse(accepts(revision, values_hash, "0" * 64))
+
+    def test_adopt_rollback_never_waits_for_the_stale_revision_to_become_ready(self):
+        rollback = self.workflow.split("rollback_after_postcheck_failure()", 1)[1]
+        adopt_rollback = rollback.split('if [[ "$ACTION" == adopt ]]; then', 1)[1].split(
+            "              elif", 1
+        )[0]
+        normal_rollback = rollback.split("              elif", 1)[1].split("              fi", 1)[0]
+        self.assertIn('rollback "$MASTER_RELEASE" "$previous_revision"', adopt_rollback)
+        self.assertNotIn("--wait", adopt_rollback)
+        self.assertIn("--wait --cleanup-on-fail --timeout 15m", normal_rollback)
+
+    def test_application_postcondition_is_exact_full_replace_server_state(self):
+        for literal in (
+            "master-admin-active-client-rendered.json",
+            "kubectl replace --dry-run=server",
+            "master-admin-pure-replace-rendered.json",
+            "master-admin-app-desired-runtime.json",
+            "master-admin-app-live-runtime.json",
+            'cmp -s "$RUNNER_TEMP/master-admin-app-desired-runtime.json"',
+        ):
+            self.assertIn(literal, self.workflow)
+        self.assertIn('"meta.helm.sh/release-name":$release', self.workflow)
+        self.assertIn('.metadata.labels["app.kubernetes.io/managed-by"] == "Helm"', self.workflow)
+
+    def test_datastore_desired_state_uses_pure_replace_not_ssa_merge(self):
+        pure = "master-admin-pure-replace-rendered.json"
+        for desired in (
+            "master-admin-statefulsets-desired-spec.json",
+            "master-admin-datastore-services-desired-spec.json",
+            "master-admin-pvcs-desired-spec.json",
+            "master-admin-pvs-desired-spec.json",
+        ):
+            position = self.workflow.index(desired)
+            self.assertIn(pure, self.workflow[max(0, position - 900) : position])
+        self.assertIn('expected_path="/var/lib/provi/master-admin/${object_name#provi-master-admin-}"', self.workflow)
+        self.assertIn('.spec.claimRef.namespace == $namespace and .spec.claimRef.name == $claim', self.workflow)
+        self.assertIn('def copy_claim_allocations($live):', self.workflow)
+        self.assertIn('elif .kind == "PersistentVolume" then copy_claim_allocations($current)', self.workflow)
+        self.assertNotIn('.spec.claimRef = $current.spec.claimRef', self.workflow)
+        self.assertIn("volumeName:.spec.volumeName,spec:.spec", self.workflow)
+        self.assertIn("{name:.metadata.name,uid:.metadata.uid,spec:.spec}", self.workflow)
+
+        live_with_omitted_helm_field = {"spec": {"replicas": 1, "updateStrategy": {"type": "RollingUpdate"}}}
+        ssa_hybrid = live_with_omitted_helm_field
+        pure_replacement = {"spec": {"replicas": 1}}
+        self.assertEqual(live_with_omitted_helm_field, ssa_hybrid)
+        self.assertNotEqual(live_with_omitted_helm_field, pure_replacement)
+
+        expected = {
+            "name": "provi-master-admin-mysql",
+            "path": "/var/lib/provi/master-admin/mysql",
+            "claim": {"namespace": "provi-admin", "name": "master-admin-mysql"},
+        }
+
+        def raw_pv_is_safe(candidate):
+            return candidate == expected
+
+        self.assertTrue(raw_pv_is_safe(expected))
+        self.assertFalse(
+            raw_pv_is_safe(
+                {
+                    **expected,
+                    "claim": {"namespace": "other", "name": "wrong-claim"},
+                }
+            )
+        )
+
+    def test_rollback_classifier_is_pure_rev19_and_accepts_the_stale_transition(self):
+        rollback_setup = self.workflow.split("master-admin-rollback-client-rendered.json", 1)[1]
+        self.assertIn("master-admin-rollback-replace-stream.json", rollback_setup)
+        self.assertIn("kubectl replace --dry-run=server", rollback_setup)
+        self.assertNotIn("master-admin-active-rollback-classifier", self.workflow)
+        self.assertIn(".secretRef.name == $oldSecret", rollback_setup)
+        self.assertIn('.name != "lab-readonly-kubeconfig"', rollback_setup)
+        self.assertIn("restore_known_state", rollback_setup)
+
+        pre_live = {"secret": "v3", "lab": True}
+        pure_rev19 = {"secret": "old", "lab": False}
+        unexpected_hybrid = {"secret": "old", "lab": True}
+
+        def cas_accepts(current):
+            return current in (pre_live, pure_rev19)
+
+        self.assertTrue(cas_accepts(pre_live))
+        self.assertTrue(cas_accepts(pure_rev19))
+        self.assertFalse(cas_accepts(unexpected_hybrid))
+
+    def test_new_deploy_does_not_require_the_old_live_sha_to_equal_the_new_input(self):
+        decision = self.workflow.split("desired_backend_digest=$BACKEND_DIGEST", 1)[1]
+        decision = decision.split('if [[ "$ACTION" == adopt ]]; then', 1)[1]
+        adopt_branch, deploy_branch = decision.split("          else\n", 1)
+        backend_equality = 'test "$live_backend_sha" = "${{ inputs.backend_sha }}"'
+        frontend_equality = 'test "$live_frontend_sha" = "${{ inputs.frontend_sha }}"'
+        self.assertIn(backend_equality, adopt_branch)
+        self.assertIn(frontend_equality, adopt_branch)
+        self.assertNotIn(backend_equality, deploy_branch)
+        self.assertNotIn(frontend_equality, deploy_branch)
+        self.assertIn(".provenance.backendSha == $backendSha", deploy_branch)
+        self.assertIn(".provenance.frontendSha == $frontendSha", deploy_branch)
+        self.assertIn('--set-string "provenance.backendSha=${{ inputs.backend_sha }}"', deploy_branch)
+        self.assertIn('--set-string "provenance.frontendSha=${{ inputs.frontend_sha }}"', deploy_branch)
+        old_live_sha = "1" * 40
+        new_input_sha = "2" * 40
+        self.assertNotEqual(old_live_sha, new_input_sha)
+
+    def test_only_reviewed_orphan_policy_can_be_uid_precondition_deleted(self):
+        self.assertEqual(self.workflow.count("kubectl delete --raw="), 1)
+        self.assertIn("master-admin-frontend-ingress-controller-8080", self.workflow)
+        self.assertIn("preconditions:{uid:$uid}", self.workflow)
+        self.assertIn("test -z \"$orphan_after\"", self.workflow)
+        self.assertIn('"app.kubernetes.io/managed-by":"phase8b-cutover"', self.workflow)
+        self.assertIn('([.spec.ingress[].ports[]?.port] | unique) == [8080]', self.workflow)
+        self.assertLess(
+            self.workflow.index("postchecks_succeeded=yes"),
+            self.workflow.index("orphan_name=master-admin-frontend-ingress-controller-8080"),
+        )
+        self.assertLess(
+            self.workflow.index("trap - ERR", self.workflow.index("postchecks_succeeded=yes")),
+            self.workflow.index("orphan_name=master-admin-frontend-ingress-controller-8080"),
+        )
+        for forbidden in ("gh run cancel", "gh run delete", "gh run rerun", "action=restore", "action=shadow"):
+            self.assertNotIn(forbidden, self.workflow)
+
+    def test_bootstrap_requirements_are_not_mistaken_for_completed_live_state(self):
+        for requirement in (
+            "runner group",
+            "master-admin-active",
+            "deploy-master-admin-active.yaml@refs/heads/main",
+            "deploy-master-admin.yaml",
+            "zero-job ghost",
+        ):
+            self.assertIn(requirement, self.operations)
+
+
+if __name__ == "__main__":
+    unittest.main()

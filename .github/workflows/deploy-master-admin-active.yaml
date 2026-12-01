@@ -1,0 +1,1305 @@
+name: Deploy Master Admin ACTIVE
+run-name: "Master Admin ACTIVE ${{ inputs.action }} — BE ${{ inputs.backend_sha }} / FE ${{ inputs.frontend_sha }}"
+
+# Phase 8-A의 RESTORE/SHADOW 이력 workflow와 분리된 현재 운영 전용 경로다.
+# GitHub-hosted runner는 고정 소스를 테스트하고 immutable 이미지만 게시한다.
+# 실제 클러스터 읽기/변경은 보호 environment 승인 뒤 provi-master 전용 runner만 수행한다.
+# Secret 값은 GitHub Actions나 Helm values로 이동하지 않으며, 이미 존재하는 immutable
+# Secret의 이름·type·key 집합과 protected-environment hash verifier만 검증한다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "probe=drift, adopt=현 live 정본 1회 수렴, deploy=신규 이미지+ACTIVE 갱신"
+        required: true
+        type: choice
+        options: [probe, adopt, deploy]
+        default: probe
+      reviewed_workflow_sha:
+        description: "검토·승인한 admin_infra main의 정확한 40자리 commit SHA"
+        required: true
+        type: string
+      chart_sha:
+        description: "검토한 admin_infra-proposed chart의 정확한 40자리 commit SHA"
+        required: true
+        type: string
+      backend_sha:
+        description: "배포할 admin_be main의 정확한 40자리 commit SHA"
+        required: true
+        type: string
+      frontend_sha:
+        description: "배포할 admin_fe main의 정확한 40자리 commit SHA"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  # 역사적 RESTORE/SHADOW workflow와도 같은 lock을 사용한다. 과거 zero-job
+  # ghost가 남아 있으면 임의 취소하지 않고 운영자가 먼저 검토·종료한다.
+  group: proposed-stack-operation
+  cancel-in-progress: false
+
+env:
+  MASTER_NAMESPACE: provi-admin
+  MASTER_RELEASE: master-admin
+  ACTIVE_VALUES: .github/config/master-admin-active-values.yaml
+  APPLICATION_SECRET: master-admin-be-config-active-lab-slack-v3
+  DATABASE_SECRET: master-admin-database
+  FARM_READONLY_SECRET: master-admin-farm-readonly
+  LAB_READONLY_SECRET: master-admin-lab-readonly
+  DATASTORE_INFRA_SHA: ff1e93176f136da74b9c26ad493e2ae50ad3e584
+  ADOPT_SOURCE_REVISION: "19"
+  ADOPT_SOURCE_VALUES_SHA256: dd11fd604c0ec3c173522218be10af2fe4c841ad7eedfad4eb66645bb55578dd
+  ADOPT_SOURCE_MANIFEST_SHA256: f3692ea4eca9b4b7744a85d8c458a7ed03b415a291ef06e7ac5c62dce2e7e4bc
+  BACKEND_REPOSITORY: docker.io/dguailab/admin-prod-master
+  FRONTEND_REPOSITORY: docker.io/dguailab/ailab-frontend-master
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 입력과 workflow ref 고정
+        env:
+          REVIEWED_WORKFLOW_SHA: ${{ inputs.reviewed_workflow_sha }}
+          CHART_SHA: ${{ inputs.chart_sha }}
+          BACKEND_SHA: ${{ inputs.backend_sha }}
+          FRONTEND_SHA: ${{ inputs.frontend_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$REVIEWED_WORKFLOW_SHA"
+          for sha in "$REVIEWED_WORKFLOW_SHA" "$CHART_SHA" "$BACKEND_SHA" "$FRONTEND_SHA"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+
+      - name: 승인된 ACTIVE workflow 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.reviewed_workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 고정된 Master Admin chart 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_infra-proposed
+          ref: ${{ inputs.chart_sha }}
+          path: proposed
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 고정된 Admin BE 소스 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_be
+          ref: ${{ inputs.backend_sha }}
+          path: backend
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 고정된 Admin FE 소스 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_fe
+          ref: ${{ inputs.frontend_sha }}
+          path: frontend
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 소스와 비밀값 없는 ACTIVE 정본 계약 검증
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C workflow-source rev-parse HEAD)" = "${{ inputs.reviewed_workflow_sha }}"
+          test "$(git -C proposed rev-parse HEAD)" = "${{ inputs.chart_sha }}"
+          test "$(git -C backend rev-parse HEAD)" = "${{ inputs.backend_sha }}"
+          test "$(git -C frontend rev-parse HEAD)" = "${{ inputs.frontend_sha }}"
+          git -C proposed merge-base --is-ancestor "${{ inputs.chart_sha }}" origin/main
+          git -C backend merge-base --is-ancestor "${{ inputs.backend_sha }}" origin/main
+          git -C frontend merge-base --is-ancestor "${{ inputs.frontend_sha }}" origin/main
+          test -f proposed/ops/master-admin/Chart/Chart.yaml
+          test -f backend/Dockerfile
+          test -x backend/gradlew
+          test -f frontend/Dockerfile
+          test -f frontend/package.json
+          values=workflow-source/.github/config/master-admin-active-values.yaml
+          test -f "$values"
+          test "$(grep -Ec '^dataMode: ACTIVE$' "$values")" = 1
+          test "$(grep -Ec '^runtimeMode: ACTIVE$' "$values")" = 1
+          test "$(grep -Ec '^  applicationSecretName: master-admin-be-config-active-lab-slack-v3$' "$values")" = 1
+          test "$(grep -Ec '^    secretName: master-admin-lab-readonly$' "$values")" = 1
+          test "$(grep -Ec '^  datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584$' "$values")" = 1
+          if grep -Eq '^[[:space:]]*kind:[[:space:]]*Secret([[:space:]]|$)' "$values"; then
+            exit 1
+          fi
+          if grep -Eqi '^[[:space:]]*(password|token|webhook|private[-_]?key)[[:space:]]*:' "$values"; then
+            exit 1
+          fi
+          grep -Fq '.Values.adminBackend.labReadOnlyCredential.enabled' proposed/ops/master-admin/Chart/templates/backend.yaml
+          grep -Fq '.Values.provenance.datastoreInfraSha' proposed/ops/master-admin/Chart/templates/database.yaml
+          test "$(grep -Fc 'port: 8080' proposed/ops/master-admin/Chart/templates/networkpolicy.yaml)" -ge 2
+          helm lint proposed/ops/master-admin/Chart \
+            --namespace provi-admin --values "$values"
+          helm template master-admin proposed/ops/master-admin/Chart \
+            --namespace provi-admin --values "$values" \
+            > "$RUNNER_TEMP/master-admin-active-hosted-render.yaml"
+          test "$(grep -Fc 'master-admin-lab-readonly' "$RUNNER_TEMP/master-admin-active-hosted-render.yaml")" -ge 1
+          test "$(grep -Fc 'datastore-infra-sha: ff1e93176f136da74b9c26ad493e2ae50ad3e584' "$RUNNER_TEMP/master-admin-active-hosted-render.yaml")" = 1
+  backend-image:
+    needs: source
+    if: inputs.action == 'deploy'
+    environment: master-admin-image-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: 고정된 Admin BE 소스 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_be
+          ref: ${{ inputs.backend_sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Admin BE 전체 테스트
+        run: ./gradlew build --no-daemon
+      - name: Docker Hub 로그인
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: 빌더 준비
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Admin BE immutable 이미지 게시
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ env.BACKEND_REPOSITORY }}:${{ inputs.backend_sha }}
+          labels: org.opencontainers.image.revision=${{ inputs.backend_sha }}
+          cache-from: type=gha,scope=master-admin-active-backend
+          cache-to: type=gha,mode=max,scope=master-admin-active-backend
+      - name: Admin BE digest 검증
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: '[[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]'
+
+  frontend-image:
+    needs: source
+    if: inputs.action == 'deploy'
+    environment: master-admin-image-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: 고정된 Admin FE 소스 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_fe
+          ref: ${{ inputs.frontend_sha }}
+          persist-credentials: false
+      - name: Master 내부 Backend endpoint로 nginx build 입력 고정
+        shell: bash
+        run: |
+          set -euo pipefail
+          old='http://admin-prod.default.svc.cluster.local;'
+          new='http://master-admin-backend.provi-admin.svc.cluster.local;'
+          test "$(grep -Foc "$old" nginx.conf)" = 1
+          test "$(grep -Foc "$new" nginx.conf)" = 0
+          patched=$(mktemp "$RUNNER_TEMP/master-admin-nginx.XXXXXXXX")
+          sed "s|$old|$new|" nginx.conf > "$patched"
+          test "$(grep -Foc "$old" "$patched")" = 0
+          test "$(grep -Foc "$new" "$patched")" = 1
+          if grep -Eq 'admin-prod\.(default|ailab-operation)|containerssh-config-service|ailab-infra' "$patched"; then
+            exit 1
+          fi
+          mv "$patched" nginx.conf
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 10
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Admin FE 전체 테스트와 빌드
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run lint
+          pnpm run build
+          pnpm test
+      - name: Docker Hub 로그인
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: 빌더 준비
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Admin FE immutable 이미지 게시
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ env.FRONTEND_REPOSITORY }}:${{ inputs.frontend_sha }}
+          labels: org.opencontainers.image.revision=${{ inputs.frontend_sha }}
+          cache-from: type=gha,scope=master-admin-active-frontend
+          cache-to: type=gha,mode=max,scope=master-admin-active-frontend
+      - name: Admin FE digest 검증
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: '[[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]'
+
+  execute:
+    needs: [source, backend-image, frontend-image]
+    if: >-
+      ${{ always() && needs.source.result == 'success' &&
+          (((inputs.action == 'probe' || inputs.action == 'adopt') && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped') ||
+           (inputs.action == 'deploy' && needs.backend-image.result == 'success' && needs.frontend-image.result == 'success')) }}
+    environment: master-admin-active
+    runs-on:
+      group: provi-master-deploy
+      labels: provi-master-deploy
+    timeout-minutes: 30
+    steps:
+      - name: 승인된 ACTIVE workflow 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.reviewed_workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+      - name: 고정된 Master Admin chart 체크아웃
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: CSID-DGU/admin_infra-proposed
+          ref: ${{ inputs.chart_sha }}
+          path: proposed
+          persist-credentials: false
+
+      - name: 전용 runner와 Master API 경계 검증
+        env:
+          KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "${{ inputs.reviewed_workflow_sha }}"
+          test "$(hostname)" = CSID-DGU-Desktop
+          test "$(id -un)" = svmanager
+          test -r "$KUBECONFIG"
+          test "$(stat -c '%U:%G:%a' "$KUBECONFIG")" = root:svmanager:640
+          test "$(kubectl config current-context)" = provi-master
+          test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = https://192.168.2.199:6443
+          test "$(kubectl --request-timeout=20s get --raw=/readyz)" = ok
+          test "$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')" = provi-master
+          test "$(kubectl get nodes -o json | jq '.items | length')" = 1
+          for command in awk base64 bash chmod cmp git grep helm jq kubectl mktemp sha256sum sort stat; do
+            command -v "$command" >/dev/null
+          done
+
+      - name: 외부 Secret의 비밀값 없는 identity 계약 검증
+        env:
+          KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
+          APPLICATION_SECRET_DATA_SHA256: ${{ secrets.MASTER_ADMIN_APPLICATION_SECRET_DATA_SHA256 }}
+          DATABASE_SECRET_DATA_SHA256: ${{ secrets.MASTER_ADMIN_DATABASE_SECRET_DATA_SHA256 }}
+          FARM_READONLY_DATA_SHA256: ${{ secrets.MASTER_ADMIN_FARM_READONLY_DATA_SHA256 }}
+          LAB_READONLY_DATA_SHA256: ${{ secrets.MASTER_ADMIN_LAB_READONLY_DATA_SHA256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for expected_hash in \
+            "$APPLICATION_SECRET_DATA_SHA256" \
+            "$DATABASE_SECRET_DATA_SHA256" \
+            "$FARM_READONLY_DATA_SHA256" \
+            "$LAB_READONLY_DATA_SHA256"
+          do
+            [[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]]
+          done
+          data_hash() {
+            jq -cS '.data' | sha256sum | awk '{print $1}'
+          }
+          application=$(kubectl -n "$MASTER_NAMESPACE" get secret "$APPLICATION_SECRET" -o json)
+          jq -e --arg name "$APPLICATION_SECRET" --arg namespace "$MASTER_NAMESPACE" '
+            .metadata.name == $name and .metadata.namespace == $namespace and
+            .type == "Opaque" and .immutable == true and
+            ((.metadata.ownerReferences // []) | length == 0) and
+            ((.data | keys | sort) == ["SPRING_APPLICATION_JSON", "application.yml", "google-client.json"])
+          ' <<<"$application" >/dev/null
+          test "$(data_hash <<<"$application")" = "$APPLICATION_SECRET_DATA_SHA256"
+          database=$(kubectl -n "$MASTER_NAMESPACE" get secret "$DATABASE_SECRET" -o json)
+          jq -e --arg name "$DATABASE_SECRET" --arg namespace "$MASTER_NAMESPACE" '
+            .metadata.name == $name and .metadata.namespace == $namespace and
+            .type == "Opaque" and .immutable == true and
+            ((.metadata.ownerReferences // []) | length == 0) and
+            ((.data | keys | sort) == ["mysql-password", "mysql-root-password", "mysql-username", "redis-password"])
+          ' <<<"$database" >/dev/null
+          test "$(data_hash <<<"$database")" = "$DATABASE_SECRET_DATA_SHA256"
+          farm=$(kubectl -n "$MASTER_NAMESPACE" get secret "$FARM_READONLY_SECRET" -o json)
+          jq -e --arg name "$FARM_READONLY_SECRET" --arg namespace "$MASTER_NAMESPACE" '
+            .metadata.name == $name and .metadata.namespace == $namespace and
+            .type == "Opaque" and .immutable == true and
+            ((.metadata.ownerReferences // []) | length == 0) and
+            ((.data | keys | sort) == ["kubeconfig"])
+          ' <<<"$farm" >/dev/null
+          test "$(data_hash <<<"$farm")" = "$FARM_READONLY_DATA_SHA256"
+          lab=$(kubectl -n "$MASTER_NAMESPACE" get secret "$LAB_READONLY_SECRET" -o json)
+          test "$FARM_READONLY_SECRET" != "$LAB_READONLY_SECRET"
+          jq -e --arg name "$LAB_READONLY_SECRET" --arg namespace "$MASTER_NAMESPACE" '
+            .metadata.name == $name and .metadata.namespace == $namespace and
+            .type == "Opaque" and .immutable == true and
+            ((.metadata.ownerReferences // []) | length == 0) and
+            ((.data | keys | sort) == ["kubeconfig"])
+          ' <<<"$lab" >/dev/null
+          test "$(data_hash <<<"$lab")" = "$LAB_READONLY_DATA_SHA256"
+
+      - name: ACTIVE chart 렌더, 단일 writer, 데이터스토어 불변 경계 검증
+        env:
+          ACTION: ${{ inputs.action }}
+          BACKEND_DIGEST: ${{ needs.backend-image.outputs.digest }}
+          FRONTEND_DIGEST: ${{ needs.frontend-image.outputs.digest }}
+          KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chart=proposed/ops/master-admin/Chart
+          values=workflow-source/$ACTIVE_VALUES
+          test "$(git -C workflow-source rev-parse HEAD)" = "${{ inputs.reviewed_workflow_sha }}"
+          test "$(git -C proposed rev-parse HEAD)" = "${{ inputs.chart_sha }}"
+          test "$(helm -n "$MASTER_NAMESPACE" status "$MASTER_RELEASE" -o json | jq -r .info.status)" = deployed
+          test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.data-mode}')" = ACTIVE
+          test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.runtime-mode}')" = ACTIVE
+
+          master_backend=$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o json)
+          jq -e --arg secret "$APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
+            .metadata.deletionTimestamp == null and .spec.replicas == 1 and
+            .status.readyReplicas == 1 and .status.availableReplicas == 1 and
+            any(.spec.template.spec.containers[].envFrom[]?; .secretRef.name == $secret) and
+            any(.spec.template.spec.volumes[]?;
+              .name == "lab-readonly-kubeconfig" and .secret.secretName == $lab and
+              .secret.defaultMode == 256 and .secret.items == [{"key":"kubeconfig","path":"kubeconfig"}]) and
+            any(.spec.template.spec.containers[].volumeMounts[]?;
+              .name == "lab-readonly-kubeconfig" and
+              .mountPath == "/etc/provi/kubeconfigs/lab-readonly.yaml" and
+              .subPath == "kubeconfig" and .readOnly == true)
+          ' <<<"$master_backend" >/dev/null
+
+          # FARM credential은 비밀값을 출력하지 않고 임시 0600 파일로만 해제한다.
+          # 권한 범위가 pods/events로 제한되어 있어 production writer의 실제 Pod가
+          # 하나도 없다는 것을 현재 API에서 확인한다.
+          farm_kubeconfig=$(mktemp "$RUNNER_TEMP/farm-readonly.XXXXXXXX")
+          trap 'rm -f -- "$farm_kubeconfig"' EXIT
+          kubectl -n "$MASTER_NAMESPACE" get secret "$FARM_READONLY_SECRET" -o json \
+            | jq -er '.data.kubeconfig' | base64 -d > "$farm_kubeconfig"
+          chmod 0600 "$farm_kubeconfig"
+          test "$(kubectl --kubeconfig="$farm_kubeconfig" --request-timeout=20s get --raw=/readyz)" = ok
+          farm_admin_pods=$(kubectl --kubeconfig="$farm_kubeconfig" --request-timeout=20s \
+            -n ailab-operation get pods -l app=admin-prod -o json)
+          jq -e '[.items[] | select(.metadata.deletionTimestamp == null)] | length == 0' \
+            <<<"$farm_admin_pods" >/dev/null
+
+          set_args=()
+          if [[ "$ACTION" == deploy ]]; then
+            [[ "$BACKEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$FRONTEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            set_args+=(
+              --set-string "provenance.infraSha=${{ inputs.chart_sha }}"
+              --set-string "provenance.backendSha=${{ inputs.backend_sha }}"
+              --set-string "provenance.frontendSha=${{ inputs.frontend_sha }}"
+              --set-string "adminBackend.image.digest=$BACKEND_DIGEST"
+              --set-string "adminFrontend.image.digest=$FRONTEND_DIGEST"
+            )
+          else
+            # probe는 Git에 남은 최초 기준 digest를 거짓 provenance와 결합하지
+            # 않는다. 현재 Helm release에 저장된 source/digest를 입력 source SHA와
+            # 실제 Deployment image에 대조한 뒤 render override로만 사용한다.
+            stored_values=$(helm -n "$MASTER_NAMESPACE" get values "$MASTER_RELEASE" -o json)
+            jq -e --arg datastore "$DATASTORE_INFRA_SHA" \
+              --arg backendRepo "$BACKEND_REPOSITORY" --arg frontendRepo "$FRONTEND_REPOSITORY" '
+                ((.provenance.datastoreInfraSha // $datastore) == $datastore) and
+                .adminBackend.image.repository == $backendRepo and
+                .adminFrontend.image.repository == $frontendRepo and
+                (.provenance.infraSha | test("^[0-9a-f]{40}$")) and
+                (.provenance.backendSha | test("^[0-9a-f]{40}$")) and
+                (.provenance.frontendSha | test("^[0-9a-f]{40}$")) and
+                (.adminBackend.image.digest | test("^sha256:[0-9a-f]{64}$")) and
+                (.adminFrontend.image.digest | test("^sha256:[0-9a-f]{64}$"))
+              ' <<<"$stored_values" >/dev/null
+            live_infra_sha=$(jq -er '.provenance.infraSha' <<<"$stored_values")
+            live_backend_sha=$(jq -er '.provenance.backendSha' <<<"$stored_values")
+            live_frontend_sha=$(jq -er '.provenance.frontendSha' <<<"$stored_values")
+            live_backend_digest=$(jq -er '.adminBackend.image.digest' <<<"$stored_values")
+            live_frontend_digest=$(jq -er '.adminFrontend.image.digest' <<<"$stored_values")
+            test "$live_backend_sha" = "${{ inputs.backend_sha }}"
+            test "$live_frontend_sha" = "${{ inputs.frontend_sha }}"
+            test "$(jq -r '.spec.template.spec.containers[0].image' <<<"$master_backend")" = \
+              "$BACKEND_REPOSITORY@$live_backend_digest"
+            test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend \
+              -o jsonpath='{.spec.template.spec.containers[0].image}')" = \
+              "$FRONTEND_REPOSITORY@$live_frontend_digest"
+            render_infra_sha=$live_infra_sha
+            if [[ "$ACTION" == adopt ]]; then
+              render_infra_sha="${{ inputs.chart_sha }}"
+            fi
+            set_args+=(
+              --set-string "provenance.infraSha=$render_infra_sha"
+              --set-string "provenance.backendSha=$live_backend_sha"
+              --set-string "provenance.frontendSha=$live_frontend_sha"
+              --set-string "adminBackend.image.digest=$live_backend_digest"
+              --set-string "adminFrontend.image.digest=$live_frontend_digest"
+            )
+          fi
+
+          helm lint "$chart" --namespace "$MASTER_NAMESPACE" --values "$values" "${set_args[@]}"
+          helm template "$MASTER_RELEASE" "$chart" \
+            --namespace "$MASTER_NAMESPACE" --values "$values" "${set_args[@]}" \
+            > "$RUNNER_TEMP/master-admin-active.yaml"
+          # --force-conflicts는 dry-run 응답을 API-defaulted JSON으로 얻기 위한
+          # 옵션일 뿐 실제 managedFields나 리소스에는 어떤 변경도 쓰지 않는다.
+          kubectl apply --dry-run=server --server-side --force-conflicts \
+            --field-manager=master-admin-active-probe \
+            -f "$RUNNER_TEMP/master-admin-active.yaml" -o json \
+            | jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
+            > "$RUNNER_TEMP/master-admin-active-rendered.json"
+          jq -e '
+            .apiVersion == "v1" and .kind == "List" and
+            (.items | type == "array") and (.items | length > 0) and
+            ([.items[] | [.apiVersion, .kind, .metadata.namespace, .metadata.name] | @json] |
+              length == (unique | length))
+          ' "$RUNNER_TEMP/master-admin-active-rendered.json" >/dev/null
+          test "$(grep -c 'master-admin-be-config-active-lab-slack-v3' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 2
+          test "$(grep -c 'master-admin-lab-readonly' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 1
+          test "$(grep -c '192.168.1.198/32' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 2
+          test "$(grep -c '192.168.2.198/32' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 1
+          jq -e --arg datastore "$DATASTORE_INFRA_SHA" --arg farm "$FARM_READONLY_SECRET" \
+            --arg lab "$LAB_READONLY_SECRET" '
+            def object($kind; $name): first(.items[] | select(.kind == $kind and .metadata.name == $name));
+            (object("Deployment"; "master-admin-backend")) as $backend |
+            (object("ConfigMap"; "master-admin-release-contract")) as $contract |
+            (object("NetworkPolicy"; "master-admin-frontend")) as $frontendPolicy |
+            $contract.data["farm-readonly-credential-enabled"] == "true" and
+            $contract.data["lab-readonly-credential-enabled"] == "true" and
+            $contract.data["datastore-infra-sha"] == $datastore and
+            any($backend.spec.template.spec.volumes[]?;
+              .name == "farm-readonly-kubeconfig" and .secret.secretName == $farm and
+              .secret.defaultMode == 256) and
+            any($backend.spec.template.spec.containers[].volumeMounts[]?;
+              .name == "farm-readonly-kubeconfig" and
+              .mountPath == "/etc/provi/kubeconfigs/farm-readonly.yaml" and
+              .subPath == "kubeconfig" and .readOnly == true) and
+            any($backend.spec.template.spec.volumes[]?;
+              .name == "lab-readonly-kubeconfig" and .secret.secretName == $lab and
+              .secret.defaultMode == 256) and
+            any($backend.spec.template.spec.containers[].volumeMounts[]?;
+              .name == "lab-readonly-kubeconfig" and
+              .mountPath == "/etc/provi/kubeconfigs/lab-readonly.yaml" and
+              .subPath == "kubeconfig" and .readOnly == true) and
+            ([object("StatefulSet"; "master-admin-mysql"), object("StatefulSet"; "master-admin-redis")] |
+              all(.spec.template.metadata.annotations["provi.dgu.ac.kr/infra-sha"] == $datastore)) and
+            ([ $frontendPolicy.spec.ingress[].ports[]?.port ] | unique) == [8080]
+          ' "$RUNNER_TEMP/master-admin-active-rendered.json" >/dev/null
+
+          # SSA apply dry-run은 다른 field manager의 omitted field를 보존한다. 이를
+          # desired SOT로 오인하지 않도록 raw Helm objects에 현재 RV와 Service의
+          # API-allocated immutable fields만 주입한 full-replace server dry-run을 만든다.
+          # 이 경로는 --dry-run=server라 API에 어떤 변경도 쓰지 않는다.
+          kubectl create --dry-run=client -f "$RUNNER_TEMP/master-admin-active.yaml" -o json \
+            | jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
+            > "$RUNNER_TEMP/master-admin-active-client-rendered.json"
+          : > "$RUNNER_TEMP/master-admin-pure-replace-stream.json"
+          while IFS= read -r desired_object; do
+            object_kind=$(jq -er '.kind' <<<"$desired_object")
+            object_name=$(jq -er '.metadata.name' <<<"$desired_object")
+            if [[ "$object_kind" == PersistentVolume ]]; then
+              current_object=$(kubectl get persistentvolume "$object_name" -o json)
+              expected_claim="master-admin-${object_name#provi-master-admin-}"
+              expected_path="/var/lib/provi/master-admin/${object_name#provi-master-admin-}"
+              jq -e --arg name "$object_name" --arg namespace "$MASTER_NAMESPACE" \
+                --arg claim "$expected_claim" --arg path "$expected_path" '
+                .metadata.name == $name and .spec.storageClassName == "provi-master-admin-local" and
+                .spec.local.path == $path and .spec.claimRef.apiVersion == "v1" and
+                .spec.claimRef.kind == "PersistentVolumeClaim" and
+                .spec.claimRef.namespace == $namespace and .spec.claimRef.name == $claim and
+                (.spec.claimRef | has("uid") | not) and
+                (.spec.claimRef | has("resourceVersion") | not)
+              ' <<<"$desired_object" >/dev/null
+              jq -e --arg name "$object_name" --arg namespace "$MASTER_NAMESPACE" \
+                --arg claim "$expected_claim" --arg path "$expected_path" '
+                .metadata.name == $name and .spec.storageClassName == "provi-master-admin-local" and
+                .spec.local.path == $path and .spec.claimRef.apiVersion == "v1" and
+                .spec.claimRef.kind == "PersistentVolumeClaim" and
+                .spec.claimRef.namespace == $namespace and .spec.claimRef.name == $claim and
+                (.spec.claimRef.uid | test("^[0-9a-f-]{36}$"))
+              ' <<<"$current_object" >/dev/null
+            else
+              current_object=$(kubectl -n "$MASTER_NAMESPACE" get "${object_kind,,}" "$object_name" -o json)
+            fi
+            current_rv=$(jq -er '.metadata.resourceVersion' <<<"$current_object")
+            jq -c --arg rv "$current_rv" --arg release "$MASTER_RELEASE" \
+              --arg namespace "$MASTER_NAMESPACE" --argjson current "$current_object" '
+                def copy_service_allocations($live):
+                  reduce ["clusterIP","clusterIPs","ipFamilies","ipFamilyPolicy","healthCheckNodePort"][] as $key
+                    (.; if ($live.spec | has($key))
+                      then .spec[$key] = $live.spec[$key]
+                      else del(.spec[$key]) end);
+                def copy_claim_allocations($live):
+                  reduce ["uid","resourceVersion"][] as $key
+                    (.; if ($live.spec.claimRef | has($key))
+                      then .spec.claimRef[$key] = $live.spec.claimRef[$key]
+                      else del(.spec.claimRef[$key]) end);
+                .metadata.resourceVersion = $rv |
+                .metadata.annotations = ((.metadata.annotations // {}) + {
+                  "meta.helm.sh/release-name":$release,
+                  "meta.helm.sh/release-namespace":$namespace
+                }) |
+                if .kind == "Service" then copy_service_allocations($current)
+                elif .kind == "PersistentVolume" then copy_claim_allocations($current)
+                else . end
+              ' <<<"$desired_object" \
+              > "$RUNNER_TEMP/master-admin-pure-replace-input.json"
+            kubectl replace --dry-run=server \
+              -f "$RUNNER_TEMP/master-admin-pure-replace-input.json" -o json \
+              >> "$RUNNER_TEMP/master-admin-pure-replace-stream.json"
+          done < <(jq -c '
+            .items[] | select(
+              (.kind == "Deployment" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "Service") or
+              (.kind == "StatefulSet" and
+                (.metadata.name == "master-admin-mysql" or .metadata.name == "master-admin-redis")) or
+              (.kind == "PersistentVolumeClaim") or
+              (.kind == "PersistentVolume") or
+              (.kind == "NetworkPolicy") or
+              (.kind == "ConfigMap" and .metadata.name == "master-admin-release-contract"))
+          ' "$RUNNER_TEMP/master-admin-active-client-rendered.json")
+          jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
+            "$RUNNER_TEMP/master-admin-pure-replace-stream.json" \
+            > "$RUNNER_TEMP/master-admin-pure-replace-rendered.json"
+
+          # adopt/deploy 성공은 selected field가 아니라 pure API-defaulted desired
+          # application body 전체와 live가 같아야 한다. standalone phase8b policy는
+          # Helm-owned가 아니므로 비교 대상에서 제외하고 아래에서 별도 정리한다.
+          jq -cS '
+            def relevant:
+              (.kind == "Deployment" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "Service" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "NetworkPolicy") or
+              (.kind == "ConfigMap" and .metadata.name == "master-admin-release-contract");
+            def stable:
+              {apiVersion,kind,
+                metadata:{name:.metadata.name,namespace:.metadata.namespace,
+                  labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                  ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // [])},
+                body:(if .kind == "ConfigMap"
+                  then {data:(.data // {}),binaryData:(.binaryData // {})}
+                  else {spec:.spec} end)};
+            [.items[] | select(relevant) | stable] |
+              sort_by(.kind,.metadata.namespace,.metadata.name)
+          ' "$RUNNER_TEMP/master-admin-pure-replace-rendered.json" \
+            > "$RUNNER_TEMP/master-admin-app-desired-runtime.json"
+
+          # server-side dry-run 결과와 live 모두 같은 API-defaulted StatefulSet
+          # spec을 쓴다. creationTimestamp 같은 무의미한 template metadata는
+          # 제외하되, replicas/updateStrategy/serviceName을 포함한 전체 spec과
+          # 실제 rollout을 일으키는 모든 labels/annotations/Pod spec을 비교한다.
+          kubectl -n "$MASTER_NAMESPACE" get statefulset \
+            master-admin-mysql master-admin-redis -o json \
+            | jq -cS '[.items[] | {name:.metadata.name, uid:.metadata.uid,
+                generation:.metadata.generation,
+                spec:(.spec | .template = {
+                  metadata:{labels:(.template.metadata.labels // {}),
+                    annotations:(.template.metadata.annotations // {})},
+                  spec:.template.spec})}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-statefulsets-before.json"
+          jq -cS '[.items[] | select(.kind == "StatefulSet") |
+              {name:.metadata.name,
+                spec:(.spec | .template = {
+                  metadata:{labels:(.template.metadata.labels // {}),
+                    annotations:(.template.metadata.annotations // {})},
+                  spec:.template.spec})}] | sort_by(.name)' \
+            "$RUNNER_TEMP/master-admin-pure-replace-rendered.json" \
+            > "$RUNNER_TEMP/master-admin-statefulsets-desired-spec.json"
+          jq -cS '[.[] | {name, spec}]' "$RUNNER_TEMP/master-admin-statefulsets-before.json" \
+            > "$RUNNER_TEMP/master-admin-statefulsets-live-spec.json"
+          cmp -s "$RUNNER_TEMP/master-admin-statefulsets-live-spec.json" \
+            "$RUNNER_TEMP/master-admin-statefulsets-desired-spec.json"
+
+          kubectl -n "$MASTER_NAMESPACE" get service \
+            master-admin-mysql master-admin-redis -o json \
+            | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] |
+              sort_by(.name)' > "$RUNNER_TEMP/master-admin-datastore-services-before.json"
+          jq -cS '[.items[] | select(.kind == "Service" and
+              (.metadata.name == "master-admin-mysql" or .metadata.name == "master-admin-redis")) |
+              {name:.metadata.name,spec:.spec}] | sort_by(.name)' \
+            "$RUNNER_TEMP/master-admin-pure-replace-rendered.json" \
+            > "$RUNNER_TEMP/master-admin-datastore-services-desired-spec.json"
+          jq -cS '[.[] | {name,spec}]' "$RUNNER_TEMP/master-admin-datastore-services-before.json" \
+            > "$RUNNER_TEMP/master-admin-datastore-services-live-spec.json"
+          cmp -s "$RUNNER_TEMP/master-admin-datastore-services-live-spec.json" \
+            "$RUNNER_TEMP/master-admin-datastore-services-desired-spec.json"
+
+          kubectl -n "$MASTER_NAMESPACE" get pvc \
+            master-admin-mysql master-admin-redis master-admin-backup -o json \
+            | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                volumeName:.spec.volumeName,spec:.spec}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-pvcs-before.json"
+          jq -cS '[.items[] | select(.kind == "PersistentVolumeClaim") |
+              {name:.metadata.name,volumeName:.spec.volumeName,spec:.spec}] | sort_by(.name)' \
+            "$RUNNER_TEMP/master-admin-pure-replace-rendered.json" \
+            > "$RUNNER_TEMP/master-admin-pvcs-desired-spec.json"
+          jq -cS '[.[] | del(.uid)]' "$RUNNER_TEMP/master-admin-pvcs-before.json" \
+            > "$RUNNER_TEMP/master-admin-pvcs-live-spec.json"
+          cmp -s "$RUNNER_TEMP/master-admin-pvcs-live-spec.json" \
+            "$RUNNER_TEMP/master-admin-pvcs-desired-spec.json"
+          mapfile -t pv_names < <(jq -r '.[].volumeName' "$RUNNER_TEMP/master-admin-pvcs-before.json" | sort)
+          test "${#pv_names[@]}" = 3
+          kubectl get pv "${pv_names[@]}" -o json | jq -cS '
+            [.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] | sort_by(.name)
+          ' > "$RUNNER_TEMP/master-admin-pvs-before.json"
+          jq -cS '[.items[] | select(.kind == "PersistentVolume") |
+            {name:.metadata.name,spec:.spec}] | sort_by(.name)' \
+            "$RUNNER_TEMP/master-admin-pure-replace-rendered.json" \
+            > "$RUNNER_TEMP/master-admin-pvs-desired-spec.json"
+          jq -cS '[.[] | del(.uid)]' "$RUNNER_TEMP/master-admin-pvs-before.json" \
+            > "$RUNNER_TEMP/master-admin-pvs-live-spec.json"
+          cmp -s "$RUNNER_TEMP/master-admin-pvs-live-spec.json" \
+            "$RUNNER_TEMP/master-admin-pvs-desired-spec.json"
+          kubectl -n "$MASTER_NAMESPACE" get pods \
+            -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json \
+            | jq -cS '[.items[] | select(.metadata.labels["app.kubernetes.io/component"] == "mysql" or
+                .metadata.labels["app.kubernetes.io/component"] == "redis") |
+                {name:.metadata.name,uid:.metadata.uid}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-datastore-pods-before.json"
+          test "$(jq length "$RUNNER_TEMP/master-admin-datastore-pods-before.json")" = 2
+
+          if [[ "$ACTION" == probe ]]; then
+            set +e
+            kubectl diff --server-side=true --force-conflicts \
+              --field-manager=master-admin-active-probe \
+              -f "$RUNNER_TEMP/master-admin-active.yaml" \
+              > "$RUNNER_TEMP/master-admin-active.diff"
+            diff_rc=$?
+            set -e
+            # kubectl diff: 0=no drift, 1=reviewable drift, >1=API/tool error.
+            test "$diff_rc" -le 1
+          fi
+
+      - name: ACTIVE release 원자적 갱신
+        if: inputs.action != 'probe'
+        env:
+          ACTION: ${{ inputs.action }}
+          KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
+          BACKEND_DIGEST: ${{ needs.backend-image.outputs.digest }}
+          FRONTEND_DIGEST: ${{ needs.frontend-image.outputs.digest }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chart=proposed/ops/master-admin/Chart
+          values=workflow-source/$ACTIVE_VALUES
+          helm -n "$MASTER_NAMESPACE" get values "$MASTER_RELEASE" -o json \
+            | jq -cS . > "$RUNNER_TEMP/master-admin-values-before.json"
+          current_values=$(<"$RUNNER_TEMP/master-admin-values-before.json")
+          live_deployments=$(kubectl -n "$MASTER_NAMESPACE" get deployment \
+            master-admin-backend master-admin-frontend -o json)
+          jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+            labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+            ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+            spec:.spec}] |
+            sort_by(.name)' <<<"$live_deployments" \
+            > "$RUNNER_TEMP/master-admin-app-runtime-before.json"
+          live_app_services=$(kubectl -n "$MASTER_NAMESPACE" get service \
+            master-admin-backend master-admin-frontend -o json)
+          jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+            labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+            ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+            spec:.spec}] |
+            sort_by(.name)' <<<"$live_app_services" \
+            > "$RUNNER_TEMP/master-admin-app-services-before.json"
+          live_networkpolicies=$(kubectl -n "$MASTER_NAMESPACE" get networkpolicy \
+            -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json)
+          jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+            labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+            ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+            spec:.spec}] |
+            sort_by(.name)' <<<"$live_networkpolicies" \
+            > "$RUNNER_TEMP/master-admin-networkpolicies-before.json"
+          live_contract=$(kubectl -n "$MASTER_NAMESPACE" get configmap \
+            master-admin-release-contract -o json)
+          jq -cS '[{name:.metadata.name,uid:.metadata.uid,
+            labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+            ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+            data:(.data // {}),binaryData:(.binaryData // {})}]' <<<"$live_contract" \
+            > "$RUNNER_TEMP/master-admin-release-contract-before.json"
+          live_backend_sha=$(jq -er 'first(.items[] | select(.metadata.name == "master-admin-backend")) |
+            .spec.template.metadata.annotations["provi.dgu.ac.kr/backend-sha"]' <<<"$live_deployments")
+          live_frontend_sha=$(jq -er 'first(.items[] | select(.metadata.name == "master-admin-frontend")) |
+            .spec.template.metadata.annotations["provi.dgu.ac.kr/frontend-sha"]' <<<"$live_deployments")
+          live_backend_image=$(jq -er 'first(.items[] | select(.metadata.name == "master-admin-backend")) |
+            .spec.template.spec.containers[0].image' <<<"$live_deployments")
+          live_frontend_image=$(jq -er 'first(.items[] | select(.metadata.name == "master-admin-frontend")) |
+            .spec.template.spec.containers[0].image' <<<"$live_deployments")
+          [[ "$live_backend_image" =~ ^${BACKEND_REPOSITORY}@sha256:[0-9a-f]{64}$ ]]
+          [[ "$live_frontend_image" =~ ^${FRONTEND_REPOSITORY}@sha256:[0-9a-f]{64}$ ]]
+          previous_revision=$(helm -n "$MASTER_NAMESPACE" history "$MASTER_RELEASE" -o json \
+            | jq -er '[.[] | select(.status == "deployed")] | last | .revision')
+          helm -n "$MASTER_NAMESPACE" get manifest "$MASTER_RELEASE" \
+            --revision "$previous_revision" \
+            > "$RUNNER_TEMP/master-admin-manifest-before.yaml"
+
+          desired_backend_digest=$BACKEND_DIGEST
+          desired_frontend_digest=$FRONTEND_DIGEST
+          if [[ "$ACTION" == adopt ]]; then
+            # rev19의 stored values/manifest는 현 live v3 Secret·LAB mount보다 오래되었다.
+            # 정확한 역사 drift에서만 현 image/source를 유지해 1회 수렴한다.
+            test "$previous_revision" = "$ADOPT_SOURCE_REVISION"
+            test "$(sha256sum "$RUNNER_TEMP/master-admin-values-before.json" | awk '{print $1}')" = \
+              "$ADOPT_SOURCE_VALUES_SHA256"
+            test "$(sha256sum "$RUNNER_TEMP/master-admin-manifest-before.yaml" | awk '{print $1}')" = \
+              "$ADOPT_SOURCE_MANIFEST_SHA256"
+            test "$live_backend_sha" = "${{ inputs.backend_sha }}"
+            test "$live_frontend_sha" = "${{ inputs.frontend_sha }}"
+            jq -e '
+              .dataMode == "ACTIVE" and .runtimeMode == "ACTIVE" and
+              .adminBackend.applicationSecretName == "master-admin-be-config-active" and
+              (.adminBackend.labReadOnlyCredential // null) == null and
+              (.provenance.datastoreInfraSha // null) == null
+            ' <<<"$current_values" >/dev/null
+            desired_backend_digest=${live_backend_image##*@}
+            desired_frontend_digest=${live_frontend_image##*@}
+          else
+            # 일반 deploy는 직전 Helm revision 자체가 canonical SOT일 때만 허용한다.
+            # stale rev19을 안전한 rollback target으로 오인하지 않는다.
+            jq -e --arg secret "$APPLICATION_SECRET" --arg farm "$FARM_READONLY_SECRET" \
+              --arg lab "$LAB_READONLY_SECRET" --arg datastore "$DATASTORE_INFRA_SHA" \
+              --arg backendImage "$live_backend_image" --arg frontendImage "$live_frontend_image" \
+              --arg backendSha "$live_backend_sha" --arg frontendSha "$live_frontend_sha" '
+                .dataMode == "ACTIVE" and .runtimeMode == "ACTIVE" and
+                .activation.confirmSingleWriter == true and
+                .adminBackend.applicationSecretName == $secret and
+                .adminBackend.farmReadOnlyCredential == {
+                  enabled:true,secretName:$farm,key:"kubeconfig",
+                  mountPath:"/etc/provi/kubeconfigs/farm-readonly.yaml"} and
+                .adminBackend.labReadOnlyCredential == {
+                  enabled:true,secretName:$lab,key:"kubeconfig",
+                  mountPath:"/etc/provi/kubeconfigs/lab-readonly.yaml"} and
+                .provenance.datastoreInfraSha == $datastore and
+                .provenance.backendSha == $backendSha and
+                .provenance.frontendSha == $frontendSha and
+                ($backendImage == (.adminBackend.image.repository + "@" + .adminBackend.image.digest)) and
+                ($frontendImage == (.adminFrontend.image.repository + "@" + .adminFrontend.image.digest))
+              ' <<<"$current_values" >/dev/null
+            [[ "$desired_backend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ "$desired_frontend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          fi
+          # rollback 후 복원은 무조건 overwrite하지 않는다. 새 field-manager의
+          # SSA dry-run은 live LAB/v3 필드를 보존하므로 classifier로 쓰지 않는다.
+          # raw rev19에 RV와 Service API 할당 필드만 넣은 full-replace dry-run으로
+          # pure stale state를 만들고, current가 pre-live 또는 이 state일 때만 CAS한다.
+          kubectl create --dry-run=client -f "$RUNNER_TEMP/master-admin-manifest-before.yaml" -o json \
+            | jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
+            > "$RUNNER_TEMP/master-admin-rollback-client-rendered.json"
+          : > "$RUNNER_TEMP/master-admin-rollback-replace-stream.json"
+          while IFS= read -r rollback_object; do
+            rollback_kind=$(jq -er '.kind' <<<"$rollback_object")
+            rollback_name=$(jq -er '.metadata.name' <<<"$rollback_object")
+            rollback_current=$(kubectl -n "$MASTER_NAMESPACE" get \
+              "${rollback_kind,,}" "$rollback_name" -o json)
+            rollback_rv=$(jq -er '.metadata.resourceVersion' <<<"$rollback_current")
+            jq -c --arg rv "$rollback_rv" --arg release "$MASTER_RELEASE" \
+              --arg namespace "$MASTER_NAMESPACE" --argjson current "$rollback_current" '
+                def copy_service_allocations($live):
+                  reduce ["clusterIP","clusterIPs","ipFamilies","ipFamilyPolicy","healthCheckNodePort"][] as $key
+                    (.; if ($live.spec | has($key))
+                      then .spec[$key] = $live.spec[$key]
+                      else del(.spec[$key]) end);
+                .metadata.resourceVersion = $rv |
+                .metadata.annotations = ((.metadata.annotations // {}) + {
+                  "meta.helm.sh/release-name":$release,
+                  "meta.helm.sh/release-namespace":$namespace
+                }) |
+                if .kind == "Service" then copy_service_allocations($current) else . end
+              ' <<<"$rollback_object" > "$RUNNER_TEMP/master-admin-rollback-replace-input.json"
+            kubectl replace --dry-run=server \
+              -f "$RUNNER_TEMP/master-admin-rollback-replace-input.json" -o json \
+              >> "$RUNNER_TEMP/master-admin-rollback-replace-stream.json"
+          done < <(jq -c '
+            .items[] | select(
+              (.kind == "Deployment" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "Service" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "NetworkPolicy") or
+              (.kind == "ConfigMap" and .metadata.name == "master-admin-release-contract"))
+          ' "$RUNNER_TEMP/master-admin-rollback-client-rendered.json")
+          jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
+            "$RUNNER_TEMP/master-admin-rollback-replace-stream.json" \
+            > "$RUNNER_TEMP/master-admin-rollback-rendered.json"
+          jq -e --arg oldSecret master-admin-be-config-active '
+            first(.items[] | select(.kind == "Deployment" and
+              .metadata.name == "master-admin-backend")) as $backend |
+            any($backend.spec.template.spec.containers[].envFrom[]?;
+              .secretRef.name == $oldSecret) and
+            all($backend.spec.template.spec.volumes[]?;
+              .name != "lab-readonly-kubeconfig") and
+            all($backend.spec.template.spec.containers[].volumeMounts[]?;
+              .name != "lab-readonly-kubeconfig")
+          ' "$RUNNER_TEMP/master-admin-rollback-rendered.json" >/dev/null
+          jq -e --arg secret "$APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
+            first(.items[] | select(.metadata.name == "master-admin-backend")) as $backend |
+            any($backend.spec.template.spec.containers[].envFrom[]?;
+              .secretRef.name == $secret) and
+            any($backend.spec.template.spec.volumes[]?;
+              .name == "lab-readonly-kubeconfig" and .secret.secretName == $lab)
+          ' <<<"$live_deployments" >/dev/null
+          upgrade_started=no
+          postchecks_succeeded=no
+          rollback_after_postcheck_failure() {
+            rc=$?
+            trap - ERR
+            if [[ "$upgrade_started" == yes && "$postchecks_succeeded" != yes ]]; then
+              echo '[ROLLBACK] ACTIVE mutation failed; restoring Helm state and exact pre-run live app specs.' >&2
+              rollback_verified=yes
+              if [[ "$ACTION" == adopt ]]; then
+                # stale rev19 app/no-LAB 상태를 Ready까지 기다리지 않는다. API에
+                # rollback state를 반영한 즉시 아래 fresh-RV CAS로 pre-live를 복원한다.
+                if ! helm -n "$MASTER_NAMESPACE" rollback "$MASTER_RELEASE" "$previous_revision" \
+                  --cleanup-on-fail --timeout 2m; then
+                  rollback_verified=no
+                fi
+              elif ! helm -n "$MASTER_NAMESPACE" rollback "$MASTER_RELEASE" "$previous_revision" \
+                --wait --cleanup-on-fail --timeout 15m; then
+                rollback_verified=no
+              fi
+              restore_known_state() {
+                local resource=$1 object_kind=$2 name=$3 field=$4 before_file=$5
+                local current before expected current_uid before_uid current_rv
+                local current_body before_body expected_body patch_file
+                local current_metadata before_metadata expected_metadata
+                local current_binary before_binary expected_binary
+                current=$(kubectl -n "$MASTER_NAMESPACE" get "$resource" "$name" -o json) || return 1
+                before=$(jq -ce --arg name "$name" 'first(.[] | select(.name == $name))' \
+                  "$before_file") || return 1
+                current_uid=$(jq -er '.metadata.uid' <<<"$current") || return 1
+                before_uid=$(jq -er '.uid' <<<"$before") || return 1
+                test "$current_uid" = "$before_uid" || return 1
+                current_metadata=$(jq -cS '{labels:(.metadata.labels // {}),
+                  annotations:(.metadata.annotations // {}),
+                  ownerReferences:(.metadata.ownerReferences // []),
+                  finalizers:(.metadata.finalizers // [])}' <<<"$current") || return 1
+                before_metadata=$(jq -cS '{labels,annotations,ownerReferences,finalizers}' \
+                  <<<"$before") || return 1
+                current_body=$(jq -cS --arg field "$field" \
+                  'if $field == "data" then (.data // {}) else .[$field] end' <<<"$current") || return 1
+                before_body=$(jq -cS --arg field "$field" \
+                  'if $field == "data" then (.data // {}) else .[$field] end' <<<"$before") || return 1
+                current_binary=$(jq -cS '(.binaryData // {})' <<<"$current") || return 1
+                before_binary=$(jq -cS '(.binaryData // {})' <<<"$before") || return 1
+                if [[ "$current_metadata" == "$before_metadata" && \
+                      "$current_body" == "$before_body" && \
+                      "$current_binary" == "$before_binary" ]]; then
+                  return 0
+                fi
+                expected=$(jq -ce --arg kind "$object_kind" --arg name "$name" '
+                  first(.items[] | select(.kind == $kind and .metadata.name == $name))
+                ' "$RUNNER_TEMP/master-admin-rollback-rendered.json") || return 1
+                expected_metadata=$(jq -cS '{labels:(.metadata.labels // {}),
+                  annotations:(.metadata.annotations // {}),
+                  ownerReferences:(.metadata.ownerReferences // []),
+                  finalizers:(.metadata.finalizers // [])}' <<<"$expected") || return 1
+                expected_body=$(jq -cS --arg field "$field" \
+                  'if $field == "data" then (.data // {}) else .[$field] end' <<<"$expected") || return 1
+                expected_binary=$(jq -cS '(.binaryData // {})' <<<"$expected") || return 1
+                test "$current_metadata" = "$expected_metadata" || return 1
+                test "$current_body" = "$expected_body" || return 1
+                test "$current_binary" = "$expected_binary" || return 1
+                current_rv=$(jq -er '.metadata.resourceVersion' <<<"$current") || return 1
+                patch_file="$RUNNER_TEMP/$resource-$name-runtime-restore.json"
+                jq -n --arg uid "$current_uid" --arg rv "$current_rv" \
+                  --arg path "/$field" --arg field "$field" \
+                  --argjson metadata "$before_metadata" --argjson body "$before_body" \
+                  --argjson binary "$before_binary" '[
+                    {op:"test",path:"/metadata/uid",value:$uid},
+                    {op:"test",path:"/metadata/resourceVersion",value:$rv},
+                    {op:"add",path:"/metadata/labels",value:$metadata.labels},
+                    {op:"add",path:"/metadata/annotations",value:$metadata.annotations},
+                    {op:"add",path:"/metadata/ownerReferences",value:$metadata.ownerReferences},
+                    {op:"add",path:"/metadata/finalizers",value:$metadata.finalizers}
+                  ] + (if $field == "data" then [
+                    {op:"add",path:"/data",value:$body},
+                    {op:"add",path:"/binaryData",value:$binary}
+                  ] else [
+                    {op:"replace",path:$path,value:$body}
+                  ] end)' > "$patch_file" || return 1
+                kubectl -n "$MASTER_NAMESPACE" patch "$resource" "$name" \
+                  --type=json --patch-file "$patch_file" >/dev/null
+              }
+              for deployment in master-admin-backend master-admin-frontend; do
+                if ! restore_known_state deployment Deployment "$deployment" spec \
+                  "$RUNNER_TEMP/master-admin-app-runtime-before.json"; then
+                  rollback_verified=no
+                fi
+              done
+              for service in master-admin-backend master-admin-frontend; do
+                if ! restore_known_state service Service "$service" spec \
+                  "$RUNNER_TEMP/master-admin-app-services-before.json"; then
+                  rollback_verified=no
+                fi
+              done
+              mapfile -t policy_names < <(
+                jq -r '.[].name' "$RUNNER_TEMP/master-admin-networkpolicies-before.json" | sort
+              )
+              for policy in "${policy_names[@]}"; do
+                if ! restore_known_state networkpolicy NetworkPolicy "$policy" spec \
+                  "$RUNNER_TEMP/master-admin-networkpolicies-before.json"; then
+                  rollback_verified=no
+                fi
+              done
+              if ! restore_known_state configmap ConfigMap master-admin-release-contract data \
+                "$RUNNER_TEMP/master-admin-release-contract-before.json"; then
+                rollback_verified=no
+              fi
+                if ! test "$(helm -n "$MASTER_NAMESPACE" status "$MASTER_RELEASE" -o json \
+                  | jq -r .info.status)" = deployed; then
+                  rollback_verified=no
+                fi
+                if ! helm -n "$MASTER_NAMESPACE" get values "$MASTER_RELEASE" -o json \
+                  | jq -cS . > "$RUNNER_TEMP/master-admin-values-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-values-before.json" \
+                  "$RUNNER_TEMP/master-admin-values-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! helm -n "$MASTER_NAMESPACE" get manifest "$MASTER_RELEASE" \
+                  > "$RUNNER_TEMP/master-admin-manifest-after-rollback.yaml"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-manifest-before.yaml" \
+                  "$RUNNER_TEMP/master-admin-manifest-after-rollback.yaml"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get statefulset \
+                  master-admin-mysql master-admin-redis -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name, uid:.metadata.uid,
+                      generation:.metadata.generation,
+                      spec:(.spec | .template = {
+                        metadata:{labels:(.template.metadata.labels // {}),
+                          annotations:(.template.metadata.annotations // {})},
+                        spec:.template.spec})}] | sort_by(.name)' \
+                  > "$RUNNER_TEMP/master-admin-statefulsets-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-statefulsets-before.json" \
+                  "$RUNNER_TEMP/master-admin-statefulsets-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get service \
+                  master-admin-mysql master-admin-redis -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] |
+                    sort_by(.name)' \
+                  > "$RUNNER_TEMP/master-admin-datastore-services-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-datastore-services-before.json" \
+                  "$RUNNER_TEMP/master-admin-datastore-services-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get pvc \
+                  master-admin-mysql master-admin-redis master-admin-backup -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                      volumeName:.spec.volumeName,spec:.spec}] | sort_by(.name)' \
+                  > "$RUNNER_TEMP/master-admin-pvcs-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-pvcs-before.json" \
+                  "$RUNNER_TEMP/master-admin-pvcs-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                mapfile -t rollback_pv_names < <(
+                  jq -r '.[].spec.volumeName' "$RUNNER_TEMP/master-admin-pvcs-before.json" | sort
+                )
+                if ! kubectl get pv "${rollback_pv_names[@]}" -o json | jq -cS '
+                    [.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] | sort_by(.name)
+                  ' > "$RUNNER_TEMP/master-admin-pvs-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-pvs-before.json" \
+                  "$RUNNER_TEMP/master-admin-pvs-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get pods \
+                  -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json \
+                  | jq -cS '[.items[] | select(.metadata.labels["app.kubernetes.io/component"] == "mysql" or
+                      .metadata.labels["app.kubernetes.io/component"] == "redis") |
+                      {name:.metadata.name,uid:.metadata.uid}] | sort_by(.name)' \
+                  > "$RUNNER_TEMP/master-admin-datastore-pods-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-datastore-pods-before.json" \
+                  "$RUNNER_TEMP/master-admin-datastore-pods-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" rollout status \
+                  deployment/master-admin-backend --timeout=10m; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" rollout status \
+                  deployment/master-admin-frontend --timeout=10m; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get deployment \
+                  master-admin-backend master-admin-frontend -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                    labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                    ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+                    spec:.spec}] |
+                    sort_by(.name)' > "$RUNNER_TEMP/master-admin-app-runtime-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-app-runtime-before.json" \
+                  "$RUNNER_TEMP/master-admin-app-runtime-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get service \
+                  master-admin-backend master-admin-frontend -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                    labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                    ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+                    spec:.spec}] |
+                    sort_by(.name)' > "$RUNNER_TEMP/master-admin-app-services-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-app-services-before.json" \
+                  "$RUNNER_TEMP/master-admin-app-services-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get networkpolicy \
+                  -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json \
+                  | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                    labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                    ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+                    spec:.spec}] |
+                    sort_by(.name)' > "$RUNNER_TEMP/master-admin-networkpolicies-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-networkpolicies-before.json" \
+                  "$RUNNER_TEMP/master-admin-networkpolicies-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+                if ! kubectl -n "$MASTER_NAMESPACE" get configmap \
+                  master-admin-release-contract -o json \
+                  | jq -cS '[{name:.metadata.name,uid:.metadata.uid,
+                    labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                    ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // []),
+                    data:(.data // {}),binaryData:(.binaryData // {})}]' \
+                  > "$RUNNER_TEMP/master-admin-release-contract-after-rollback.json"; then
+                  rollback_verified=no
+                elif ! cmp -s "$RUNNER_TEMP/master-admin-release-contract-before.json" \
+                  "$RUNNER_TEMP/master-admin-release-contract-after-rollback.json"; then
+                  rollback_verified=no
+                fi
+              if [[ "$rollback_verified" != yes ]]; then
+                echo '[ROLLBACK ERROR] Prior values or protected datastore identity were not restored exactly.' >&2
+              else
+                echo '[ROLLBACK VERIFIED] Prior values, readiness, and protected datastore identity are exact.' >&2
+              fi
+            fi
+            exit "$rc"
+          }
+          trap rollback_after_postcheck_failure ERR
+
+          helm_args=(
+            upgrade "$MASTER_RELEASE" "$chart"
+            --namespace "$MASTER_NAMESPACE"
+            --values "$values"
+            --set-string "provenance.infraSha=${{ inputs.chart_sha }}"
+            --set-string "provenance.backendSha=${{ inputs.backend_sha }}"
+            --set-string "provenance.frontendSha=${{ inputs.frontend_sha }}"
+            --set-string "adminBackend.image.digest=$desired_backend_digest"
+            --set-string "adminFrontend.image.digest=$desired_frontend_digest"
+            --wait --timeout 15m --history-max 20
+          )
+          if [[ "$ACTION" == adopt ]]; then
+            # Helm 4 SSA ownership을 reviewed chart로 한 번 수렴한다. 실패 시
+            # 위 trap이 stale Helm manifest만이 아니라 pre-run live spec까지 복원한다.
+            helm_args+=(--server-side --force-conflicts)
+          else
+            helm_args+=(--atomic)
+          fi
+          upgrade_started=yes
+          helm "${helm_args[@]}"
+
+          kubectl -n "$MASTER_NAMESPACE" rollout status deployment/master-admin-backend --timeout=10m
+          kubectl -n "$MASTER_NAMESPACE" rollout status deployment/master-admin-frontend --timeout=10m
+          kubectl -n "$MASTER_NAMESPACE" get statefulset \
+            master-admin-mysql master-admin-redis -o json \
+            | jq -cS '[.items[] | {name:.metadata.name, uid:.metadata.uid,
+                generation:.metadata.generation,
+                spec:(.spec | .template = {
+                  metadata:{labels:(.template.metadata.labels // {}),
+                    annotations:(.template.metadata.annotations // {})},
+                  spec:.template.spec})}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-statefulsets-after.json"
+          cmp -s "$RUNNER_TEMP/master-admin-statefulsets-before.json" \
+            "$RUNNER_TEMP/master-admin-statefulsets-after.json"
+          kubectl -n "$MASTER_NAMESPACE" get service \
+            master-admin-mysql master-admin-redis -o json \
+            | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] |
+              sort_by(.name)' > "$RUNNER_TEMP/master-admin-datastore-services-after.json"
+          cmp -s "$RUNNER_TEMP/master-admin-datastore-services-before.json" \
+            "$RUNNER_TEMP/master-admin-datastore-services-after.json"
+          kubectl -n "$MASTER_NAMESPACE" get pvc \
+            master-admin-mysql master-admin-redis master-admin-backup -o json \
+            | jq -cS '[.items[] | {name:.metadata.name,uid:.metadata.uid,
+                volumeName:.spec.volumeName,spec:.spec}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-pvcs-after.json"
+          cmp -s "$RUNNER_TEMP/master-admin-pvcs-before.json" "$RUNNER_TEMP/master-admin-pvcs-after.json"
+          mapfile -t pv_names < <(jq -r '.[].spec.volumeName' "$RUNNER_TEMP/master-admin-pvcs-after.json" | sort)
+          kubectl get pv "${pv_names[@]}" -o json | jq -cS '
+            [.items[] | {name:.metadata.name,uid:.metadata.uid,spec:.spec}] | sort_by(.name)
+          ' > "$RUNNER_TEMP/master-admin-pvs-after.json"
+          cmp -s "$RUNNER_TEMP/master-admin-pvs-before.json" "$RUNNER_TEMP/master-admin-pvs-after.json"
+          kubectl -n "$MASTER_NAMESPACE" get pods \
+            -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json \
+            | jq -cS '[.items[] | select(.metadata.labels["app.kubernetes.io/component"] == "mysql" or
+                .metadata.labels["app.kubernetes.io/component"] == "redis") |
+                {name:.metadata.name,uid:.metadata.uid}] | sort_by(.name)' \
+            > "$RUNNER_TEMP/master-admin-datastore-pods-after.json"
+          cmp -s "$RUNNER_TEMP/master-admin-datastore-pods-before.json" \
+            "$RUNNER_TEMP/master-admin-datastore-pods-after.json"
+
+          live_values=$(helm -n "$MASTER_NAMESPACE" get values "$MASTER_RELEASE" -o json)
+          jq -e --arg secret "$APPLICATION_SECRET" --arg farm "$FARM_READONLY_SECRET" \
+            --arg lab "$LAB_READONLY_SECRET" --arg datastore "$DATASTORE_INFRA_SHA" \
+            --arg backend "$desired_backend_digest" --arg frontend "$desired_frontend_digest" '
+              .dataMode == "ACTIVE" and .runtimeMode == "ACTIVE" and
+              .activation.confirmSingleWriter == true and
+              .adminBackend.applicationSecretName == $secret and
+              .adminBackend.farmReadOnlyCredential.enabled == true and
+              .adminBackend.farmReadOnlyCredential.secretName == $farm and
+              .adminBackend.labReadOnlyCredential.enabled == true and
+              .adminBackend.labReadOnlyCredential.secretName == $lab and
+              .provenance.datastoreInfraSha == $datastore and
+              .adminBackend.image.digest == $backend and
+              .adminFrontend.image.digest == $frontend and
+              ([.networkPolicy.backendExtraEgress[] |
+                select(.cidr == "192.168.1.198/32" and (.ports | sort) == [6443, 30082])] | length) == 1 and
+              ([.networkPolicy.backendExtraEgress[] |
+                select(.cidr == "192.168.2.198/32" and (.ports | sort) == [6443, 30482])] | length) == 1
+            ' <<<"$live_values" >/dev/null
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].secretRef.name}')" = "$APPLICATION_SECRET"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.volumes[?(@.name=="application-config")].secret.secretName}')" = "$APPLICATION_SECRET"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.volumes[?(@.name=="farm-readonly-kubeconfig")].secret.secretName}')" = "$FARM_READONLY_SECRET"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="farm-readonly-kubeconfig")].mountPath}')" = /etc/provi/kubeconfigs/farm-readonly.yaml
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.volumes[?(@.name=="lab-readonly-kubeconfig")].secret.secretName}')" = "$LAB_READONLY_SECRET"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[?(@.name=="lab-readonly-kubeconfig")].mountPath}')" = /etc/provi/kubeconfigs/lab-readonly.yaml
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/backend-sha}')" = "${{ inputs.backend_sha }}"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend -o jsonpath='{.spec.template.metadata.annotations.provi\.dgu\.ac\.kr/frontend-sha}')" = "${{ inputs.frontend_sha }}"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$BACKEND_REPOSITORY@$desired_backend_digest"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-frontend -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$FRONTEND_REPOSITORY@$desired_frontend_digest"
+          test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.lab-readonly-credential-enabled}')" = true
+          test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.farm-readonly-credential-enabled}')" = true
+          test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.datastore-infra-sha}')" = "$DATASTORE_INFRA_SHA"
+          kubectl -n "$MASTER_NAMESPACE" get deployment \
+            master-admin-backend master-admin-frontend -o json \
+            > "$RUNNER_TEMP/master-admin-app-live-deployments.json"
+          kubectl -n "$MASTER_NAMESPACE" get service \
+            master-admin-backend master-admin-frontend -o json \
+            > "$RUNNER_TEMP/master-admin-app-live-services.json"
+          kubectl -n "$MASTER_NAMESPACE" get networkpolicy \
+            -l 'app.kubernetes.io/instance=master-admin,app.kubernetes.io/name=master-admin' -o json \
+            > "$RUNNER_TEMP/master-admin-app-live-networkpolicies.json"
+          kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o json \
+            > "$RUNNER_TEMP/master-admin-app-live-contract.json"
+          jq -s '{items:[.[] | if .kind == "List" then .items[] else . end]}' \
+            "$RUNNER_TEMP/master-admin-app-live-deployments.json" \
+            "$RUNNER_TEMP/master-admin-app-live-services.json" \
+            "$RUNNER_TEMP/master-admin-app-live-networkpolicies.json" \
+            "$RUNNER_TEMP/master-admin-app-live-contract.json" \
+            > "$RUNNER_TEMP/master-admin-app-live-objects.json"
+          jq -cS '
+            def relevant:
+              (.kind == "Deployment" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "Service" and
+                (.metadata.name == "master-admin-backend" or .metadata.name == "master-admin-frontend")) or
+              (.kind == "NetworkPolicy" and
+                .metadata.labels["app.kubernetes.io/managed-by"] == "Helm") or
+              (.kind == "ConfigMap" and .metadata.name == "master-admin-release-contract");
+            def stable:
+              {apiVersion,kind,
+                metadata:{name:.metadata.name,namespace:.metadata.namespace,
+                  labels:(.metadata.labels // {}),annotations:(.metadata.annotations // {}),
+                  ownerReferences:(.metadata.ownerReferences // []),finalizers:(.metadata.finalizers // [])},
+                body:(if .kind == "ConfigMap"
+                  then {data:(.data // {}),binaryData:(.binaryData // {})}
+                  else {spec:.spec} end)};
+            [.items[] | select(relevant) | stable] |
+              sort_by(.kind,.metadata.namespace,.metadata.name)
+          ' "$RUNNER_TEMP/master-admin-app-live-objects.json" \
+            > "$RUNNER_TEMP/master-admin-app-live-runtime.json"
+          cmp -s "$RUNNER_TEMP/master-admin-app-desired-runtime.json" \
+            "$RUNNER_TEMP/master-admin-app-live-runtime.json"
+          frontend_policy=$(kubectl -n "$MASTER_NAMESPACE" get networkpolicy master-admin-frontend -o json)
+          jq -e '
+            ([.spec.ingress[].ports[]?.port] | unique) == [8080] and
+            any(.spec.ingress[];
+              any(.from[]?;
+                .namespaceSelector.matchLabels["kubernetes.io/metadata.name"] == "ingress-nginx" and
+                .podSelector.matchLabels["app.kubernetes.io/component"] == "controller") and
+              any(.ports[]?; .protocol == "TCP" and .port == 8080))
+          ' <<<"$frontend_policy" >/dev/null
+
+          # 여기까지가 Helm transaction의 필수 postcondition이다. 이후 standalone
+          # policy 정리는 이미 동등한 Helm 8080 policy가 활성인 상태에서 수행하며,
+          # cleanup 관찰 오류가 과거 port-80 revision rollback을 유발하지 않는다.
+          postchecks_succeeded=yes
+          trap - ERR
+
+          orphan_name=master-admin-frontend-ingress-controller-8080
+          if ! orphan=$(kubectl -n "$MASTER_NAMESPACE" get networkpolicy "$orphan_name" \
+            --ignore-not-found -o json); then
+            echo '[ERROR] Could not classify the reviewed standalone NetworkPolicy.' >&2
+            exit 1
+          fi
+          if [[ -n "$orphan" ]]; then
+            jq -e '
+              .metadata.name == "master-admin-frontend-ingress-controller-8080" and
+              ((.metadata.ownerReferences // []) == []) and
+              .metadata.labels == {
+                "app.kubernetes.io/instance":"master-admin",
+                "app.kubernetes.io/managed-by":"phase8b-cutover",
+                "app.kubernetes.io/name":"master-admin"
+              } and
+              .spec == {
+                "ingress":[{"from":[{
+                  "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"ingress-nginx"}},
+                  "podSelector":{"matchLabels":{"app.kubernetes.io/component":"controller"}}
+                }],"ports":[{"port":8080,"protocol":"TCP"}]}],
+                "podSelector":{"matchLabels":{
+                  "app.kubernetes.io/component":"frontend",
+                  "app.kubernetes.io/instance":"master-admin",
+                  "app.kubernetes.io/name":"master-admin"
+                }},
+                "policyTypes":["Ingress"]
+              }
+            ' <<<"$orphan" >/dev/null
+            orphan_uid=$(jq -er '.metadata.uid' <<<"$orphan")
+            jq -n --arg uid "$orphan_uid" \
+              '{apiVersion:"v1",kind:"DeleteOptions",preconditions:{uid:$uid}}' \
+              > "$RUNNER_TEMP/master-admin-orphan-delete-options.json"
+            kubectl delete --raw="/apis/networking.k8s.io/v1/namespaces/$MASTER_NAMESPACE/networkpolicies/$orphan_name" \
+              -f "$RUNNER_TEMP/master-admin-orphan-delete-options.json" >/dev/null
+            if ! orphan_after=$(kubectl -n "$MASTER_NAMESPACE" get networkpolicy "$orphan_name" \
+              --ignore-not-found -o json); then
+              echo '[ERROR] Could not verify standalone NetworkPolicy deletion.' >&2
+              exit 1
+            fi
+            test -z "$orphan_after"
+          fi
