@@ -261,11 +261,11 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         self.assertIn("restore_known_state networkpolicy NetworkPolicy", self.workflow)
         self.assertIn("restore_known_state configmap ConfigMap", self.workflow)
 
-    def test_one_time_adoption_requires_the_exact_reviewed_rev19_identity(self):
+    def test_one_time_adoption_requires_the_exact_reviewed_rev20_identity(self):
         revision = re.search(r'ADOPT_SOURCE_REVISION: "([0-9]+)"', self.workflow).group(1)
         values_hash = re.search(r"ADOPT_SOURCE_VALUES_SHA256: ([0-9a-f]{64})", self.workflow).group(1)
         manifest_hash = re.search(r"ADOPT_SOURCE_MANIFEST_SHA256: ([0-9a-f]{64})", self.workflow).group(1)
-        self.assertEqual(revision, "19")
+        self.assertEqual(revision, "20")
         self.assertEqual(len(values_hash), 64)
         self.assertEqual(len(manifest_hash), 64)
         mutation_decision = self.workflow.split("desired_backend_digest=$BACKEND_DIGEST", 1)[1]
@@ -284,7 +284,9 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
             )
 
         self.assertTrue(accepts(revision, values_hash, manifest_hash))
-        self.assertFalse(accepts("20", values_hash, manifest_hash))
+        for other_revision in ("19", "21"):
+            with self.subTest(other_revision=other_revision):
+                self.assertFalse(accepts(other_revision, values_hash, manifest_hash))
         self.assertFalse(accepts(revision, "0" * 64, manifest_hash))
         self.assertFalse(accepts(revision, values_hash, "0" * 64))
 
