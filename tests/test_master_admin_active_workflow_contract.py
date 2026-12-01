@@ -250,7 +250,7 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
     def test_one_time_adoption_is_explicit_and_stale_revision_is_not_a_normal_target(self):
         self.assertIn("options: [probe, adopt, deploy]", self.workflow)
         self.assertIn('if [[ "$ACTION" == adopt ]]', self.workflow)
-        self.assertIn("--server-side --force-conflicts", self.workflow)
+        self.assertIn("helm_args+=(--server-side=true --force-conflicts)", self.workflow)
         self.assertIn('applicationSecretName == "master-admin-be-config-active"', self.workflow)
         self.assertIn('(.adminBackend.labReadOnlyCredential // null) == null', self.workflow)
         self.assertIn('(.provenance.datastoreInfraSha // null) == null', self.workflow)

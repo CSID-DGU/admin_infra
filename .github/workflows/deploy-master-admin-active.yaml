@@ -1131,7 +1131,7 @@ jobs:
           if [[ "$ACTION" == adopt ]]; then
             # Helm 4 SSA ownership을 reviewed chart로 한 번 수렴한다. 실패 시
             # 위 trap이 stale Helm manifest만이 아니라 pre-run live spec까지 복원한다.
-            helm_args+=(--server-side --force-conflicts)
+            helm_args+=(--server-side=true --force-conflicts)
           else
             helm_args+=(--atomic)
           fi
