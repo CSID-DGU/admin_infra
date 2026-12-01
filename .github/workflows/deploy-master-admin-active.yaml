@@ -52,7 +52,7 @@ env:
   FARM_READONLY_SECRET: master-admin-farm-readonly
   LAB_READONLY_SECRET: master-admin-lab-readonly
   DATASTORE_INFRA_SHA: ff1e93176f136da74b9c26ad493e2ae50ad3e584
-  ADOPT_SOURCE_REVISION: "19"
+  ADOPT_SOURCE_REVISION: "20"
   ADOPT_SOURCE_VALUES_SHA256: dd11fd604c0ec3c173522218be10af2fe4c841ad7eedfad4eb66645bb55578dd
   ADOPT_SOURCE_MANIFEST_SHA256: f3692ea4eca9b4b7744a85d8c458a7ed03b415a291ef06e7ac5c62dce2e7e4bc
   BACKEND_REPOSITORY: docker.io/dguailab/admin-prod-master
@@ -768,7 +768,7 @@ jobs:
           desired_backend_digest=$BACKEND_DIGEST
           desired_frontend_digest=$FRONTEND_DIGEST
           if [[ "$ACTION" == adopt ]]; then
-            # rev19의 stored values/manifest는 현 live v3 Secret·LAB mount보다 오래되었다.
+            # rev20은 rev19의 롤백으로 생성되었다. 두 revision의 stored values/manifest 해시는 같다.
             # 정확한 역사 drift에서만 현 image/source를 유지해 1회 수렴한다.
             test "$previous_revision" = "$ADOPT_SOURCE_REVISION"
             test "$(sha256sum "$RUNNER_TEMP/master-admin-values-before.json" | awk '{print $1}')" = \
