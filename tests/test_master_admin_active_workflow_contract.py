@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 
@@ -125,6 +126,49 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
             "ports: [30082, 6443]",
         ):
             self.assertIn(literal, self.values)
+
+    def test_hosted_render_checks_the_chart_quoted_datastore_sha_exactly(self):
+        expected = '  datastore-infra-sha: "ff1e93176f136da74b9c26ad493e2ae50ad3e584"'
+        quoted_assertion = next(
+            line.strip()
+            for line in self.workflow.splitlines()
+            if "grep -Fxc '  datastore-infra-sha:" in line
+        )
+        lab_assertion = next(
+            line.strip()
+            for line in self.workflow.splitlines()
+            if "grep -Fc 'master-admin-lab-readonly'" in line
+        )
+        self.assertIn(expected, quoted_assertion)
+        self.assertNotIn(
+            "grep -Fc 'datastore-infra-sha: ff1e93176f136da74b9c26ad493e2ae50ad3e584'",
+            self.workflow,
+        )
+        fixtures = {
+            "exact": (f"secretName: master-admin-lab-readonly\n{expected}\n", 0),
+            "wrong-sha": (
+                'secretName: master-admin-lab-readonly\n  datastore-infra-sha: "wrong"\n',
+                1,
+            ),
+            "duplicate": (
+                f"secretName: master-admin-lab-readonly\n{expected}\n{expected}\n",
+                1,
+            ),
+            "missing-lab-secret": (f"{expected}\n", 1),
+        }
+        with tempfile.TemporaryDirectory() as runner_temp:
+            rendered = Path(runner_temp) / "master-admin-active-hosted-render.yaml"
+            for name, (content, expected_rc) in fixtures.items():
+                with self.subTest(name=name):
+                    rendered.write_text(content)
+                    completed = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", f"{lab_assertion}\n{quoted_assertion}"],
+                        env={"RUNNER_TEMP": runner_temp},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.assertEqual(completed.returncode, expected_rc, completed.stderr)
 
     def test_probe_uses_server_defaulted_list_real_diff_and_exact_farm_writer_scope(self):
         self.assertIn("kubectl apply --dry-run=server --server-side --force-conflicts", self.workflow)

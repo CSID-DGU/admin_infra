@@ -151,7 +151,7 @@ jobs:
             --namespace provi-admin --values "$values" \
             > "$RUNNER_TEMP/master-admin-active-hosted-render.yaml"
           test "$(grep -Fc 'master-admin-lab-readonly' "$RUNNER_TEMP/master-admin-active-hosted-render.yaml")" -ge 1
-          test "$(grep -Fc 'datastore-infra-sha: ff1e93176f136da74b9c26ad493e2ae50ad3e584' "$RUNNER_TEMP/master-admin-active-hosted-render.yaml")" = 1
+          test "$(grep -Fxc '  datastore-infra-sha: "ff1e93176f136da74b9c26ad493e2ae50ad3e584"' "$RUNNER_TEMP/master-admin-active-hosted-render.yaml")" = 1
   backend-image:
     needs: source
     if: inputs.action == 'deploy'
