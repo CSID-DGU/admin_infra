@@ -11,10 +11,10 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "probe=drift, config=설정만 갱신, adopt=기존 rev20 복구, deploy=신규 이미지+ACTIVE 갱신"
+        description: "probe=drift, config=Secret만 갱신, routing=FARM 콜백만 갱신, adopt=기존 rev20 복구, deploy=신규 이미지+ACTIVE 갱신"
         required: true
         type: choice
-        options: [probe, config, adopt, deploy]
+        options: [probe, config, routing, adopt, deploy]
         default: probe
       reviewed_workflow_sha:
         description: "검토·승인한 admin_infra main의 정확한 40자리 commit SHA"
@@ -270,7 +270,7 @@ jobs:
     needs: [source, backend-image, frontend-image]
     if: >-
       ${{ always() && needs.source.result == 'success' &&
-          (((inputs.action == 'probe' || inputs.action == 'config' || inputs.action == 'adopt') && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped') ||
+          (((inputs.action == 'probe' || inputs.action == 'config' || inputs.action == 'routing' || inputs.action == 'adopt') && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped') ||
            (inputs.action == 'deploy' && needs.backend-image.result == 'success' && needs.frontend-image.result == 'success')) }}
     environment: master-admin-active
     runs-on:
@@ -474,7 +474,7 @@ jobs:
               -o jsonpath='{.spec.template.spec.containers[0].image}')" = \
               "$FRONTEND_REPOSITORY@$live_frontend_digest"
             render_infra_sha=$live_infra_sha
-            if [[ "$ACTION" == adopt ]]; then
+            if [[ "$ACTION" == adopt || "$ACTION" == routing ]]; then
               render_infra_sha="${{ inputs.chart_sha }}"
             fi
             set_args+=(
@@ -536,6 +536,9 @@ jobs:
               .subPath == "kubeconfig" and .readOnly == true) and
             ([object("StatefulSet"; "master-admin-mysql"), object("StatefulSet"; "master-admin-redis")] |
               all(.spec.template.metadata.annotations["provi.dgu.ac.kr/infra-sha"] == $datastore)) and
+            (object("NetworkPolicy"; "master-admin-backend") | .spec.ingress |
+              map(select(.from == [{"ipBlock":{"cidr":"192.168.2.198/32"}}])) ==
+                [{"from":[{"ipBlock":{"cidr":"192.168.2.198/32"}}],"ports":[{"port":8080,"protocol":"TCP"}]}]) and
             ([ $frontendPolicy.spec.ingress[].ports[]?.port ] | unique) == [8080]
           ' "$RUNNER_TEMP/master-admin-active-rendered.json" >/dev/null
 
@@ -833,13 +836,17 @@ jobs:
                 ($backendImage == (.adminBackend.image.repository + "@" + .adminBackend.image.digest)) and
                 ($frontendImage == (.adminFrontend.image.repository + "@" + .adminFrontend.image.digest))
               ' <<<"$current_values" >/dev/null
-            if [[ "$ACTION" == config ]]; then
-              test "$(jq -er '.provenance.infraSha' <<<"$current_values")" = "$CHART_SHA"
+            if [[ "$ACTION" == config || "$ACTION" == routing ]]; then
               test "$(jq -er '.provenance.backendSha' <<<"$current_values")" = "$BACKEND_SHA"
               test "$(jq -er '.provenance.frontendSha' <<<"$current_values")" = "$FRONTEND_SHA"
               desired_backend_digest=${live_backend_image##*@}
               desired_frontend_digest=${live_frontend_image##*@}
-              bash workflow-source/.github/scripts/verify-master-admin-config-render.sh
+              if [[ "$ACTION" == config ]]; then
+                test "$(jq -er '.provenance.infraSha' <<<"$current_values")" = "$CHART_SHA"
+                bash workflow-source/.github/scripts/verify-master-admin-config-render.sh
+              else
+                bash workflow-source/.github/scripts/verify-master-admin-routing-render.sh
+              fi
             fi
             [[ "$desired_backend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$desired_frontend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -1231,6 +1238,7 @@ jobs:
               .provenance.datastoreInfraSha == $datastore and
               .adminBackend.image.digest == $backend and
               .adminFrontend.image.digest == $frontend and
+              .networkPolicy.allowFarmConfigCallback == true and
               ([.networkPolicy.backendExtraEgress[] |
                 select(.cidr == "192.168.1.198/32" and (.ports | sort) == [6443, 30082])] | length) == 1 and
               ([.networkPolicy.backendExtraEgress[] |
