@@ -35,6 +35,10 @@ FE 기본 `nginx.conf`의 FARM 서비스 주소는 이미지 build 전에 정확
 
 따라서 BE/FE/Config Server PR을 merge했다는 사실만으로 Master Admin 또는 FARM/LAB runtime이 갱신되지는 않는다. 각 배포 workflow에 보호된 source identity와 image digest를 입력하고 environment 승인을 거쳐야 한다.
 
+## FARM의 Master 콜백
+
+`routing`은 운영 BE/FE의 소스와 이미지를 유지하고 Master chart와 FARM 콜백 정책만 반영한다. 새 chart는 기존 Helm 매니페스트와 비교해 BE/FE 및 release contract의 chart SHA, BE ingress의 FARM 관리 노드 TCP 8080 규칙 한 개만 다를 수 있다. FARM 컨트롤러가 해당 노드에서 실행되어야 하며 관리 노드가 이동하면 관측한 egress 주소를 다시 확인해야 한다. 배포 후 FARM 컨트롤러 안에서 실제 클러스터 인증 헤더로 신청 설정 API를 조회한다.
+
 ## FARM Config Server 주소 변경
 
 `config`는 현재 release의 chart·BE·FE SHA와 이미지 digest를 재사용한다. `master-admin-be-config-active-farm-url-v4`는 이전 v3 설정에서 `provi.clusters.FARM.base-url`만 `http://192.168.2.198:30482`로 변경한 immutable Secret이다. `master-admin-active` environment의 `MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256`로 v4를 검증하고, v3에서 전환할 때는 기존 해시와 설정 차이도 확인한다. v3는 롤백용으로 보존한다.

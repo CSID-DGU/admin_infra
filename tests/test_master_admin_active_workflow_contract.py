@@ -290,7 +290,7 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         self.assertNotEqual(expected([current, current]).returncode, 0)
 
     def test_one_time_adoption_is_explicit_and_stale_revision_is_not_a_normal_target(self):
-        self.assertIn("options: [probe, config, adopt, deploy]", self.workflow)
+        self.assertIn("options: [probe, config, routing, adopt, deploy]", self.workflow)
         self.assertIn('if [[ "$ACTION" == adopt ]]', self.workflow)
         self.assertIn("helm_args+=(--server-side=true --force-conflicts)", self.workflow)
         self.assertIn('applicationSecretName == "master-admin-be-config-active"', self.workflow)
