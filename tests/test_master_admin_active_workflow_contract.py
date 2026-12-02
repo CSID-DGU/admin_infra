@@ -95,12 +95,22 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
                 f"${{{{ secrets.{environment_secret} }}}}",
                 self.workflow,
             )
+        self.assertIn("secrets.MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256", self.workflow)
         self.assertIn('[[ "$expected_hash" =~ ^[0-9a-f]{64}$ ]]', self.workflow)
         self.assertIn('.immutable == true', self.workflow)
         self.assertIn('((.metadata.ownerReferences // []) | length == 0)', self.workflow)
         self.assertNotIn("kind: Secret", self.values)
         self.assertNotIn("kubectl create secret", self.workflow)
         self.assertNotIn("kubectl apply -f -", self.workflow)
+
+    def test_config_rotation_uses_existing_images_and_checks_full_render(self):
+        self.assertIn("inputs.action == 'config'", self.workflow)
+        self.assertIn('test "$live_infra_sha" = "${{ inputs.chart_sha }}"', self.workflow)
+        self.assertIn('desired_backend_digest=${live_backend_image##*@}', self.workflow)
+        self.assertIn('desired_frontend_digest=${live_frontend_image##*@}', self.workflow)
+        self.assertIn('bash workflow-source/.github/scripts/verify-master-admin-config-render.sh', self.workflow)
+        self.assertIn('(($a.data | del(.SPRING_APPLICATION_JSON)) == ($b.data | del(.SPRING_APPLICATION_JSON)))', self.workflow)
+        self.assertIn('settings) | .provi.clusters.FARM["base-url"] = "http://192.168.2.198:30482"', self.workflow)
 
     def test_all_external_actions_are_pinned_to_immutable_commits(self):
         references = re.findall(
@@ -115,7 +125,7 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
 
     def test_active_values_bind_lab_farm_and_datastore_source_of_truth(self):
         for literal in (
-            "applicationSecretName: master-admin-be-config-active-lab-slack-v3",
+            "applicationSecretName: master-admin-be-config-active-farm-url-v4",
             "secretName: master-admin-farm-readonly",
             "secretName: master-admin-lab-readonly",
             "mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml",
@@ -275,7 +285,7 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         self.assertNotEqual(expected([current, current]).returncode, 0)
 
     def test_one_time_adoption_is_explicit_and_stale_revision_is_not_a_normal_target(self):
-        self.assertIn("options: [probe, adopt, deploy]", self.workflow)
+        self.assertIn("options: [probe, config, adopt, deploy]", self.workflow)
         self.assertIn('if [[ "$ACTION" == adopt ]]', self.workflow)
         self.assertIn("helm_args+=(--server-side=true --force-conflicts)", self.workflow)
         self.assertIn('applicationSecretName == "master-admin-be-config-active"', self.workflow)
