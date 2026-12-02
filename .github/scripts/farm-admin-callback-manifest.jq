@@ -12,5 +12,10 @@ else
   map(if owned then
     if [callback | .value] == [$old] then (callback | .value) = $new
     else error("unexpected callback env contract") end
-  else . end)
+  else . end) |
+  ( .[] | select(.kind=="Deployment" and .metadata.name==$r) | .spec.replicas ) = $replicas |
+  if $gate then
+    ( .[] | select(.kind=="Service" and .metadata.name=="containerssh-config-service") |
+      .spec.selector["provi.dgu.ac.kr/callback-maintenance"] ) = "paused"
+  else . end
 end

@@ -18,14 +18,16 @@ def workloads(url):
         env = [{"name": "CLUSTER_ID", "value": "FARM"}, {"name": "ADMIN_BE_INTERNAL_URL", "value": url}]
         pod = {"spec": {"containers": [{"name": "worker", "image": "existing:sha", "env": env}]}}
         spec = {"template": pod} if kind == "Deployment" else {"jobTemplate": {"spec": {"template": pod}}}
+        if name == RELEASE:
+            spec["replicas"] = 1
         out.append({"kind": kind, "metadata": {"name": name}, "spec": spec})
     return out + [{"kind": "Service", "metadata": {"name": "containerssh-config-service"}}]
 
 
-def transform(source):
+def transform(source, gate=False, replicas=1):
     return subprocess.run(
         ["jq", "-e", "--arg", "old", OLD, "--arg", "new", NEW, "--arg", "r", RELEASE,
-         "-f", str(VALIDATOR)], text=True, input=json.dumps(source), capture_output=True,
+         "--argjson", "gate", json.dumps(gate), "--argjson", "replicas", str(replicas), "-f", str(VALIDATOR)], text=True, input=json.dumps(source), capture_output=True,
     )
 
 
@@ -34,6 +36,13 @@ class FarmAdminCallbackTest(unittest.TestCase):
         result = transform(workloads(OLD))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), workloads(NEW))
+
+    def test_gate_only_changes_service_selector_and_api_count(self):
+        result = transform(workloads(OLD), gate=True, replicas=0)
+        expected = workloads(NEW)
+        expected[0]["spec"]["replicas"] = 0
+        expected[-1]["spec"] = {"selector": {"provi.dgu.ac.kr/callback-maintenance": "paused"}}
+        self.assertEqual(json.loads(result.stdout), expected)
 
     def test_missing_target_or_unrecognized_source_fails(self):
         self.assertNotEqual(transform(workloads(OLD)[1:]).returncode, 0)
