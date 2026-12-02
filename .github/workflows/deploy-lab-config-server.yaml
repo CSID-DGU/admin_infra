@@ -8,17 +8,17 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "probe: 읽기 전용 / upgrade: API-only 유지 / activate: writer=0→canary→active"
+        description: "probe: 읽기 전용 / upgrade: API-only 유지 / active-upgrade: 기존 ACTIVE 갱신 / activate: writer=0→canary→active"
         required: true
         type: choice
-        options: [probe, upgrade, activate]
+        options: [probe, upgrade, activate, active-upgrade]
         default: probe
       ref:
-        description: "probe/upgrade/activate 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"
+        description: "모든 작업 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"
         required: true
         type: string
       expected_image_digest:
-        description: "activate: 사전 준비된 exact config-server image digest / probe·upgrade: 비워 둠"
+        description: "activate·active-upgrade: 사전 준비된 exact config-server image digest / probe·upgrade: 비워 둠"
         required: false
         type: string
         default: ""
@@ -47,7 +47,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = "refs/heads/main"
           [[ "$SOURCE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "probe, upgrade, activate는 모두 vX.Y.Z 릴리스 태그만 허용합니다." >&2
+            echo "vX.Y.Z 릴리스 태그만 허용합니다." >&2
             exit 1
           }
           case "$ACTION" in
@@ -57,9 +57,9 @@ jobs:
                 exit 1
               }
               ;;
-            activate)
+            activate|active-upgrade)
               [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-                echo "activate에는 사전 준비된 exact image digest가 필요합니다." >&2
+                echo "activate 및 active-upgrade에는 사전 준비된 exact image digest가 필요합니다." >&2
                 exit 1
               }
               ;;
@@ -101,7 +101,7 @@ jobs:
 
   image:
     needs: source
-    if: inputs.action == 'upgrade' || inputs.action == 'activate'
+    if: inputs.action == 'upgrade' || inputs.action == 'activate' || inputs.action == 'active-upgrade'
     uses: ./.github/workflows/_build-config-server-image.yaml
     with:
       source_sha: ${{ needs.source.outputs.sha }}
@@ -131,7 +131,7 @@ jobs:
               test -z "$EXPECTED_IMAGE_DIGEST"
               [[ "$BUILT_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
               ;;
-            activate)
+            activate|active-upgrade)
               [[ "$EXPECTED_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
               [[ "$BUILT_IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
               test "$BUILT_IMAGE_DIGEST" = "$EXPECTED_IMAGE_DIGEST" || {
@@ -161,6 +161,15 @@ jobs:
           ref: ${{ needs.source.outputs.sha }}
           path: proposed
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: ACTIVE 갱신 절차 체크아웃
+        if: inputs.action == 'active-upgrade'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+          persist-credentials: false
 
       - name: LAB-MGMT에서 Config Server 경계 실행
         env:
@@ -183,6 +192,11 @@ jobs:
           test "$(git -C proposed rev-parse HEAD)" = "$SOURCE_SHA"
           bash -n proposed/ops/cluster-config/deploy.sh
 
+          if [[ "$ACTION" == active-upgrade ]]; then
+            test "$(git -C workflow-source rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$IMAGE_TAG" = "$SOURCE_SHA"
+            exec bash workflow-source/.github/scripts/upgrade-active-lab-config.sh --apply
+          fi
           args=(--target lab --action "$ACTION")
           if [ "$ACTION" = "upgrade" ] || [ "$ACTION" = "activate" ]; then
             test "$IMAGE_TAG" = "$SOURCE_SHA"

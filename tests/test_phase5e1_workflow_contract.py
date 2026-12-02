@@ -61,7 +61,7 @@ class Phase5E1WorkflowContractTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 source = (WORKFLOWS / filename).read_text()
                 expected_description = (
-                    'description: "probe/upgrade/activate 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"'
+                    'description: "모든 작업 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"'
                     if target == "lab"
                     else 'description: "admin_infra-proposed 보호 태그(vX.Y.Z); callback은 현재 운영 태그 v3.3.115"'
                 )
