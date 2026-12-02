@@ -35,9 +35,15 @@ FE 기본 `nginx.conf`의 FARM 서비스 주소는 이미지 build 전에 정확
 
 따라서 BE/FE/Config Server PR을 merge했다는 사실만으로 Master Admin 또는 FARM/LAB runtime이 갱신되지는 않는다. 각 배포 workflow에 보호된 source identity와 image digest를 입력하고 environment 승인을 거쳐야 한다.
 
+## FARM Config Server 주소 변경
+
+`config`는 현재 release의 chart·BE·FE SHA와 이미지 digest를 재사용한다. `master-admin-be-config-active-farm-url-v4`는 이전 v3 설정에서 `provi.clusters.FARM.base-url`만 `http://192.168.2.198:30482`로 변경한 immutable Secret이다. `master-admin-active` environment의 `MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256`로 v4를 검증하고, v3에서 전환할 때는 기존 해시와 설정 차이도 확인한다. v3는 롤백용으로 보존한다.
+
+같은 소스로 `config`를 수동 실행하면 기존 매니페스트와 목표 매니페스트에서 BE의 세 Secret 참조만 달라야 한다. 회수·생성 작업은 BE가 다시 연결되면 자동 진행될 수 있다. 적용 후 FARM 작업 등록·결과와 신청 상태를 확인한다.
+
 ## Secret과 데이터스토어 경계
 
-Secret 값은 GitHub, Helm values, release history에 기록하지 않는다. 이미 존재하는 application v3, database, FARM readonly, LAB readonly Secret의 이름·namespace·type·immutable·ownerReference·key 집합과 `.data` canonical SHA-256만 live API에서 확인한다.
+Secret 값은 GitHub, Helm values, release history에 기록하지 않는다. 이미 존재하는 application Secret, database, FARM readonly, LAB readonly Secret의 이름·namespace·type·immutable·ownerReference·key 집합과 `.data` canonical SHA-256만 live API에서 확인한다.
 
 애플리케이션 chart provenance와 데이터스토어 provenance를 분리한다. MySQL/Redis는 검증된 `ff1e93176f136da74b9c26ad493e2ae50ad3e584` Pod-template identity를 유지하며, 배포 전후 StatefulSet UID/generation/전체 API-defaulted Pod spec, Service, PVC/PV identity와 binding, MySQL/Redis Pod UID가 모두 동일해야 한다. 이 경계가 어긋나면 배포하지 않거나, Helm 이후라면 캡처한 직전 deployed revision으로 rollback한다. rollback 후에도 직전 values·manifest, 앱 readiness, StatefulSet/Service/PVC/PV/Pod identity를 재검증한다.
 

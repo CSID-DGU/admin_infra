@@ -30,7 +30,7 @@ adminBackend:
     repository: docker.io/dguailab/admin-prod-master
     digest: sha256:dfcc03ecb5c2c067e87c275ce236a6855bf1c5931359fd0e0ea1045249238a9d
     pullPolicy: IfNotPresent
-  applicationSecretName: master-admin-be-config-active-lab-slack-v3
+  applicationSecretName: master-admin-be-config-active-farm-url-v4
   farmReadOnlyCredential:
     enabled: true
     secretName: master-admin-farm-readonly

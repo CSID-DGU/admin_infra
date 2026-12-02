@@ -11,10 +11,10 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "probe=drift, adopt=현 live 정본 1회 수렴, deploy=신규 이미지+ACTIVE 갱신"
+        description: "probe=drift, config=설정만 갱신, adopt=기존 rev20 복구, deploy=신규 이미지+ACTIVE 갱신"
         required: true
         type: choice
-        options: [probe, adopt, deploy]
+        options: [probe, config, adopt, deploy]
         default: probe
       reviewed_workflow_sha:
         description: "검토·승인한 admin_infra main의 정확한 40자리 commit SHA"
@@ -47,7 +47,8 @@ env:
   MASTER_NAMESPACE: provi-admin
   MASTER_RELEASE: master-admin
   ACTIVE_VALUES: .github/config/master-admin-active-values.yaml
-  APPLICATION_SECRET: master-admin-be-config-active-lab-slack-v3
+  PREVIOUS_APPLICATION_SECRET: master-admin-be-config-active-lab-slack-v3
+  APPLICATION_SECRET: ${{ inputs.action == 'adopt' && 'master-admin-be-config-active-lab-slack-v3' || 'master-admin-be-config-active-farm-url-v4' }}
   DATABASE_SECRET: master-admin-database
   FARM_READONLY_SECRET: master-admin-farm-readonly
   LAB_READONLY_SECRET: master-admin-lab-readonly
@@ -133,7 +134,7 @@ jobs:
           test -f "$values"
           test "$(grep -Ec '^dataMode: ACTIVE$' "$values")" = 1
           test "$(grep -Ec '^runtimeMode: ACTIVE$' "$values")" = 1
-          test "$(grep -Ec '^  applicationSecretName: master-admin-be-config-active-lab-slack-v3$' "$values")" = 1
+          test "$(grep -Ec '^  applicationSecretName: master-admin-be-config-active-farm-url-v4$' "$values")" = 1
           test "$(grep -Ec '^    secretName: master-admin-lab-readonly$' "$values")" = 1
           test "$(grep -Ec '^  datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584$' "$values")" = 1
           if grep -Eq '^[[:space:]]*kind:[[:space:]]*Secret([[:space:]]|$)' "$values"; then
@@ -269,7 +270,7 @@ jobs:
     needs: [source, backend-image, frontend-image]
     if: >-
       ${{ always() && needs.source.result == 'success' &&
-          (((inputs.action == 'probe' || inputs.action == 'adopt') && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped') ||
+          (((inputs.action == 'probe' || inputs.action == 'config' || inputs.action == 'adopt') && needs.backend-image.result == 'skipped' && needs.frontend-image.result == 'skipped') ||
            (inputs.action == 'deploy' && needs.backend-image.result == 'success' && needs.frontend-image.result == 'success')) }}
     environment: master-admin-active
     runs-on:
@@ -315,7 +316,9 @@ jobs:
       - name: 외부 Secret의 비밀값 없는 identity 계약 검증
         env:
           KUBECONFIG: /etc/kubernetes/provi-master-ci-deployer.conf
-          APPLICATION_SECRET_DATA_SHA256: ${{ secrets.MASTER_ADMIN_APPLICATION_SECRET_DATA_SHA256 }}
+          ACTION: ${{ inputs.action }}
+          PREVIOUS_APPLICATION_SHA256: ${{ secrets.MASTER_ADMIN_APPLICATION_SECRET_DATA_SHA256 }}
+          APPLICATION_SECRET_DATA_SHA256: ${{ inputs.action == 'adopt' && secrets.MASTER_ADMIN_APPLICATION_SECRET_DATA_SHA256 || secrets.MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256 }}
           DATABASE_SECRET_DATA_SHA256: ${{ secrets.MASTER_ADMIN_DATABASE_SECRET_DATA_SHA256 }}
           FARM_READONLY_DATA_SHA256: ${{ secrets.MASTER_ADMIN_FARM_READONLY_DATA_SHA256 }}
           LAB_READONLY_DATA_SHA256: ${{ secrets.MASTER_ADMIN_LAB_READONLY_DATA_SHA256 }}
@@ -341,6 +344,24 @@ jobs:
             ((.data | keys | sort) == ["SPRING_APPLICATION_JSON", "application.yml", "google-client.json"])
           ' <<<"$application" >/dev/null
           test "$(data_hash <<<"$application")" = "$APPLICATION_SECRET_DATA_SHA256"
+          start_secret=$APPLICATION_SECRET
+          if [[ "$ACTION" == config || "$ACTION" == probe ]]; then
+            start_secret=$(helm -n "$MASTER_NAMESPACE" get values "$MASTER_RELEASE" -o json | jq -er '.adminBackend.applicationSecretName')
+            [[ "$start_secret" == "$APPLICATION_SECRET" || "$start_secret" == "$PREVIOUS_APPLICATION_SECRET" ]]
+            if [[ "$start_secret" == "$PREVIOUS_APPLICATION_SECRET" ]]; then
+              previous=$(kubectl -n "$MASTER_NAMESPACE" get secret "$start_secret" -o json)
+              test "$(data_hash <<<"$previous")" = "$PREVIOUS_APPLICATION_SHA256"
+              jq -en --slurpfile old <(printf '%s' "$previous") --slurpfile new <(printf '%s' "$application") '
+                def settings: .data.SPRING_APPLICATION_JSON | @base64d | fromjson;
+                $old[0] as $a | $new[0] as $b |
+                $a.immutable == true and
+                (($a.data | del(.SPRING_APPLICATION_JSON)) == ($b.data | del(.SPRING_APPLICATION_JSON))) and
+                (($a | settings).provi.clusters.FARM["base-url"] == "http://containerssh-config-service.ailab-operation.svc.cluster.local") and
+                ((($a | settings) | .provi.clusters.FARM["base-url"] = "http://192.168.2.198:30482") == ($b | settings))
+              ' >/dev/null
+            fi
+          fi
+          echo "START_APPLICATION_SECRET=$start_secret" >> "$GITHUB_ENV"
           database=$(kubectl -n "$MASTER_NAMESPACE" get secret "$DATABASE_SECRET" -o json)
           jq -e --arg name "$DATABASE_SECRET" --arg namespace "$MASTER_NAMESPACE" '
             .metadata.name == $name and .metadata.namespace == $namespace and
@@ -385,10 +406,11 @@ jobs:
           test "$(kubectl -n "$MASTER_NAMESPACE" get configmap master-admin-release-contract -o jsonpath='{.data.runtime-mode}')" = ACTIVE
 
           master_backend=$(kubectl -n "$MASTER_NAMESPACE" get deployment master-admin-backend -o json)
-          jq -e --arg secret "$APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
+          jq -e --arg secret "$START_APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
             .metadata.deletionTimestamp == null and .spec.replicas == 1 and
             .status.readyReplicas == 1 and .status.availableReplicas == 1 and
             any(.spec.template.spec.containers[].envFrom[]?; .secretRef.name == $secret) and
+            any(.spec.template.spec.volumes[]?; .name == "application-config" and .secret.secretName == $secret) and
             any(.spec.template.spec.volumes[]?;
               .name == "lab-readonly-kubeconfig" and .secret.secretName == $lab and
               .secret.defaultMode == 256 and .secret.items == [{"key":"kubeconfig","path":"kubeconfig"}]) and
@@ -464,6 +486,10 @@ jobs:
             )
           fi
 
+          set_args+=(--set-string "adminBackend.applicationSecretName=$APPLICATION_SECRET")
+          if [[ "$ACTION" == config ]]; then
+            test "$live_infra_sha" = "${{ inputs.chart_sha }}"
+          fi
           helm lint "$chart" --namespace "$MASTER_NAMESPACE" --values "$values" "${set_args[@]}"
           helm template "$MASTER_RELEASE" "$chart" \
             --namespace "$MASTER_NAMESPACE" --values "$values" "${set_args[@]}" \
@@ -481,7 +507,7 @@ jobs:
             ([.items[] | [.apiVersion, .kind, .metadata.namespace, .metadata.name] | @json] |
               length == (unique | length))
           ' "$RUNNER_TEMP/master-admin-active-rendered.json" >/dev/null
-          test "$(grep -c 'master-admin-be-config-active-lab-slack-v3' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 2
+          test "$(grep -Fc "$APPLICATION_SECRET" "$RUNNER_TEMP/master-admin-active.yaml")" -ge 2
           test "$(grep -c 'master-admin-lab-readonly' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 1
           test "$(grep -c '192.168.1.198/32' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 2
           test "$(grep -c '192.168.2.198/32' "$RUNNER_TEMP/master-admin-active.yaml")" -ge 1
@@ -788,7 +814,7 @@ jobs:
           else
             # 일반 deploy는 직전 Helm revision 자체가 canonical SOT일 때만 허용한다.
             # stale rev19을 안전한 rollback target으로 오인하지 않는다.
-            jq -e --arg secret "$APPLICATION_SECRET" --arg farm "$FARM_READONLY_SECRET" \
+            jq -e --arg secret "$START_APPLICATION_SECRET" --arg farm "$FARM_READONLY_SECRET" \
               --arg lab "$LAB_READONLY_SECRET" --arg datastore "$DATASTORE_INFRA_SHA" \
               --arg backendImage "$live_backend_image" --arg frontendImage "$live_frontend_image" \
               --arg backendSha "$live_backend_sha" --arg frontendSha "$live_frontend_sha" '
@@ -807,6 +833,14 @@ jobs:
                 ($backendImage == (.adminBackend.image.repository + "@" + .adminBackend.image.digest)) and
                 ($frontendImage == (.adminFrontend.image.repository + "@" + .adminFrontend.image.digest))
               ' <<<"$current_values" >/dev/null
+            if [[ "$ACTION" == config ]]; then
+              test "$(jq -er '.provenance.infraSha' <<<"$current_values")" = "$CHART_SHA"
+              test "$(jq -er '.provenance.backendSha' <<<"$current_values")" = "$BACKEND_SHA"
+              test "$(jq -er '.provenance.frontendSha' <<<"$current_values")" = "$FRONTEND_SHA"
+              desired_backend_digest=${live_backend_image##*@}
+              desired_frontend_digest=${live_frontend_image##*@}
+              bash workflow-source/.github/scripts/verify-master-admin-config-render.sh
+            fi
             [[ "$desired_backend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             [[ "$desired_frontend_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           fi
@@ -853,17 +887,19 @@ jobs:
           jq -s -f workflow-source/.github/scripts/normalize-kubectl-json-list.jq \
             "$RUNNER_TEMP/master-admin-rollback-replace-stream.json" \
             > "$RUNNER_TEMP/master-admin-rollback-rendered.json"
-          jq -e --arg oldSecret master-admin-be-config-active '
-            first(.items[] | select(.kind == "Deployment" and
-              .metadata.name == "master-admin-backend")) as $backend |
-            any($backend.spec.template.spec.containers[].envFrom[]?;
-              .secretRef.name == $oldSecret) and
-            all($backend.spec.template.spec.volumes[]?;
-              .name != "lab-readonly-kubeconfig") and
-            all($backend.spec.template.spec.containers[].volumeMounts[]?;
-              .name != "lab-readonly-kubeconfig")
-          ' "$RUNNER_TEMP/master-admin-rollback-rendered.json" >/dev/null
-          jq -e --arg secret "$APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
+          if [[ "$ACTION" == adopt ]]; then
+            jq -e --arg oldSecret master-admin-be-config-active '
+              first(.items[] | select(.kind == "Deployment" and
+                .metadata.name == "master-admin-backend")) as $backend |
+              any($backend.spec.template.spec.containers[].envFrom[]?;
+                .secretRef.name == $oldSecret) and
+              all($backend.spec.template.spec.volumes[]?;
+                .name != "lab-readonly-kubeconfig") and
+              all($backend.spec.template.spec.containers[].volumeMounts[]?;
+                .name != "lab-readonly-kubeconfig")
+            ' "$RUNNER_TEMP/master-admin-rollback-rendered.json" >/dev/null
+          fi
+          jq -e --arg secret "$START_APPLICATION_SECRET" --arg lab "$LAB_READONLY_SECRET" '
             first(.items[] | select(.metadata.name == "master-admin-backend")) as $backend |
             any($backend.spec.template.spec.containers[].envFrom[]?;
               .secretRef.name == $secret) and
@@ -1121,6 +1157,7 @@ jobs:
             upgrade "$MASTER_RELEASE" "$chart"
             --namespace "$MASTER_NAMESPACE"
             --values "$values"
+            --set-string "adminBackend.applicationSecretName=$APPLICATION_SECRET"
             --set-string "provenance.infraSha=$CHART_SHA"
             --set-string "provenance.backendSha=$BACKEND_SHA"
             --set-string "provenance.frontendSha=$FRONTEND_SHA"
