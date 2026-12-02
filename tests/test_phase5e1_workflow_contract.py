@@ -63,7 +63,7 @@ class Phase5E1WorkflowContractTests(unittest.TestCase):
                 expected_description = (
                     'description: "probe/upgrade/activate 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"'
                     if target == "lab"
-                    else 'description: "probe/upgrade 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"'
+                    else 'description: "admin_infra-proposed 보호 태그(vX.Y.Z); callback은 현재 운영 태그 v3.3.115"'
                 )
                 self.assertIn(expected_description, source)
                 self.assertIn('[[ "$SOURCE_REF" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]', source)

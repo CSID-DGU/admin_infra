@@ -8,13 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "probe: 읽기 전용 검증 / upgrade: 불변 소스 SHA 이미지로 기존 release 갱신"
+        description: "probe: 읽기 전용 / upgrade: 이미지 갱신 / callback: 현재 이미지로 Master BE 주소만 전환"
         required: true
         type: choice
-        options: [probe, upgrade]
+        options: [probe, upgrade, callback]
         default: probe
       ref:
-        description: "probe/upgrade 공통: admin_infra-proposed의 보호된 릴리스 태그(vX.Y.Z)"
+        description: "admin_infra-proposed 보호 태그(vX.Y.Z); callback은 현재 운영 태그 v3.3.115"
         required: true
         type: string
       expected_image_digest:
@@ -52,9 +52,9 @@ jobs:
             exit 1
           }
           case "$ACTION" in
-            probe)
+            probe|callback)
               test -z "$EXPECTED_IMAGE_DIGEST" || {
-                echo "probe에는 expected_image_digest를 입력할 수 없습니다." >&2
+                echo "이미지 변경이 없는 작업에는 digest를 입력할 수 없습니다." >&2
                 exit 1
               }
               ;;
@@ -96,8 +96,13 @@ jobs:
           }
           tag_commit=$(git -C proposed rev-parse "refs/tags/${SOURCE_REF}^{commit}")
           test "$tag_commit" = "$sha"
-          test -f proposed/ops/cluster-config/deploy.sh
-          bash -n proposed/ops/cluster-config/deploy.sh
+          if [[ "$ACTION" == callback ]]; then
+            test "$SOURCE_REF" = v3.3.115
+            test "$sha" = 16bfd987b7443a4f67275de8e412479f73a27010
+          else
+            test -f proposed/ops/cluster-config/deploy.sh
+            bash -n proposed/ops/cluster-config/deploy.sh
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   image:
@@ -112,7 +117,7 @@ jobs:
 
   image_contract:
     needs: [source, image]
-    if: ${{ always() && needs.source.result == 'success' && (inputs.action == 'probe' || needs.image.result == 'success') }}
+    if: ${{ always() && needs.source.result == 'success' && (inputs.action == 'probe' || inputs.action == 'callback' || needs.image.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -124,7 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$ACTION" in
-            probe)
+            probe|callback)
               test -z "$EXPECTED_IMAGE_DIGEST"
               test -z "$BUILT_IMAGE_DIGEST"
               ;;
@@ -144,7 +149,7 @@ jobs:
 
   deploy:
     needs: [source, image, image_contract]
-    if: ${{ always() && needs.source.result == 'success' && needs.image_contract.result == 'success' && (inputs.action == 'probe' || needs.image.result == 'success') }}
+    if: ${{ always() && needs.source.result == 'success' && needs.image_contract.result == 'success' && (inputs.action == 'probe' || inputs.action == 'callback' || needs.image.result == 'success') }}
     runs-on:
       group: provi-farm-mgmt-deploy
       labels: provi-farm-mgmt-deploy
@@ -157,6 +162,14 @@ jobs:
           repository: CSID-DGU/admin_infra-proposed
           ref: ${{ needs.source.outputs.sha }}
           path: proposed
+          persist-credentials: false
+
+      - name: 현재 main의 설정 전환 도구 체크아웃
+        if: inputs.action == 'callback'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
           persist-credentials: false
 
       - name: FARM-MGMT에서 Config Server 경계 실행
@@ -175,6 +188,11 @@ jobs:
           test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = "https://192.168.2.198:6443"
           test "$(kubectl --request-timeout=20s get --raw=/readyz)" = "ok"
           test "$(git -C proposed rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$ACTION" == callback ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(git -C workflow-source rev-parse HEAD)" = "$GITHUB_SHA"
+            exec bash workflow-source/.github/scripts/rotate-farm-admin-callback.sh --apply
+          fi
           bash -n proposed/ops/cluster-config/deploy.sh
 
           args=(--target farm --action "$ACTION")
