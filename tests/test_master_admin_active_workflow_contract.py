@@ -109,6 +109,11 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
         self.assertIn('desired_backend_digest=${live_backend_image##*@}', self.workflow)
         self.assertIn('desired_frontend_digest=${live_frontend_image##*@}', self.workflow)
         self.assertIn('bash workflow-source/.github/scripts/verify-master-admin-config-render.sh', self.workflow)
+        preflight = self.workflow.index("bash workflow-source/.github/scripts/verify-master-admin-config-ownership.sh")
+        self.assertLess(preflight, self.workflow.index("upgrade_started=yes", preflight))
+        guard = (ROOT / ".github/scripts/verify-master-admin-config-ownership.sh").read_text()
+        self.assertIn('cmp "$RUNNER_TEMP/master-admin-config-other-live.json"', guard)
+        self.assertIn('== ($after[0] | effective)', guard)
         self.assertIn('(($a.data | del(.SPRING_APPLICATION_JSON)) == ($b.data | del(.SPRING_APPLICATION_JSON)))', self.workflow)
         self.assertIn('settings) | .provi.clusters.FARM["base-url"] = "http://192.168.2.198:30482"', self.workflow)
 

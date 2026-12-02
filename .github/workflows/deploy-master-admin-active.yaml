@@ -1169,6 +1169,9 @@ jobs:
             # Helm 4 SSA ownership을 reviewed chart로 한 번 수렴한다. 실패 시
             # 위 trap이 stale Helm manifest만이 아니라 pre-run live spec까지 복원한다.
             helm_args+=(--server-side=true --force-conflicts)
+          elif [[ "$ACTION" == config ]]; then
+            bash workflow-source/.github/scripts/verify-master-admin-config-ownership.sh
+            helm_args+=(--server-side=true --force-conflicts)
           else
             helm_args+=(--atomic)
           fi
