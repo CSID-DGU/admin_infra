@@ -102,6 +102,7 @@ class RecoveryTest(unittest.TestCase):
         body = SCRIPT[SCRIPT.index("rollback() {"):SCRIPT.index("cleanup() {")]
         with tempfile.TemporaryDirectory() as work:
             Path(work, "protected.json").write_text("")
+            Path(work, "pre-probe.txt").write_text("")
             result = subprocess.run(
                 ["bash", "-eu", "-c", body + '''
 phase=opening
@@ -123,6 +124,7 @@ kubectl_mock() { true; }
 workloads() { true; }
 active_crons() { true; }
 public_health() { true; }
+probe() { true; }
 snapshot() { true; }
 work="$1"
 rollback

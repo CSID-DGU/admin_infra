@@ -163,6 +163,7 @@ rollback() {
   esac
   "${h[@]}" rollback "$release" "$revision" --wait --timeout 12m || return 1
   workloads "$repo@$previous_digest" && active_crons "$repo@$previous_digest" && public_health || return 1
+  probe > "$work/restored-probe.txt" && cmp -s "$work/pre-probe.txt" "$work/restored-probe.txt" || return 1
   snapshot > "$work/restored.json" && cmp -s "$work/protected.json" "$work/restored.json"
 }
 cleanup() {
@@ -258,6 +259,8 @@ wait_for fenced
 workloads "$repo@$IMAGE_DIGEST"
 health false
 active_crons "$repo@$IMAGE_DIGEST"
+probe > "$work/ready-probe.txt"
+cmp -s "$work/pre-probe.txt" "$work/ready-probe.txt"
 snapshot > "$work/ready.json"
 cmp -s "$work/protected.json" "$work/ready.json"
 phase=opening
