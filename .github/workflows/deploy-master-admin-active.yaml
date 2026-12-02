@@ -536,6 +536,9 @@ jobs:
               .subPath == "kubeconfig" and .readOnly == true) and
             ([object("StatefulSet"; "master-admin-mysql"), object("StatefulSet"; "master-admin-redis")] |
               all(.spec.template.metadata.annotations["provi.dgu.ac.kr/infra-sha"] == $datastore)) and
+            (object("NetworkPolicy"; "master-admin-backend") | .spec.ingress |
+              map(select(.from == [{"ipBlock":{"cidr":"192.168.2.198/32"}}])) ==
+                [{"from":[{"ipBlock":{"cidr":"192.168.2.198/32"}}],"ports":[{"port":8080,"protocol":"TCP"}]}]) and
             ([ $frontendPolicy.spec.ingress[].ports[]?.port ] | unique) == [8080]
           ' "$RUNNER_TEMP/master-admin-active-rendered.json" >/dev/null
 
@@ -1231,6 +1234,7 @@ jobs:
               .provenance.datastoreInfraSha == $datastore and
               .adminBackend.image.digest == $backend and
               .adminFrontend.image.digest == $frontend and
+              .networkPolicy.allowFarmConfigCallback == true and
               ([.networkPolicy.backendExtraEgress[] |
                 select(.cidr == "192.168.1.198/32" and (.ports | sort) == [6443, 30082])] | length) == 1 and
               ([.networkPolicy.backendExtraEgress[] |

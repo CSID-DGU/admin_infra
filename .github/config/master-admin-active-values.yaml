@@ -130,6 +130,7 @@ networkPolicy:
       kubernetes.io/metadata.name: ingress-nginx
     podSelector:
       app.kubernetes.io/component: controller
+  allowFarmConfigCallback: true
   backendLabIngress:
     enabled: true
     cidrs:
