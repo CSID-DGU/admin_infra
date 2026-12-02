@@ -228,6 +228,8 @@ jobs:
           if grep -Eq 'admin-prod\.(default|ailab-operation)|containerssh-config-service|ailab-infra' "$patched"; then
             exit 1
           fi
+          # mktemp creates 0600, but the production initContainer reads this public config as UID 101.
+          chmod 0644 "$patched"
           mv "$patched" nginx.conf
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
@@ -261,10 +263,18 @@ jobs:
           labels: org.opencontainers.image.revision=${{ inputs.frontend_sha }}
           cache-from: type=gha,scope=master-admin-active-frontend
           cache-to: type=gha,mode=max,scope=master-admin-active-frontend
-      - name: Admin FE digest 검증
+      - name: Admin FE digest와 비루트 Nginx 설정 읽기 검증
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: '[[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]'
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt=no-new-privileges \
+            --user 101:101 --entrypoint /bin/sh "$FRONTEND_REPOSITORY@$IMAGE_DIGEST" -ceu '
+              input=/etc/nginx/conf.d/default.conf
+              test "$(grep -Fxc "    listen 80;" "$input")" = 1
+              grep -Fq "http://master-admin-backend.provi-admin.svc.cluster.local;" "$input"
+            '
 
   execute:
     needs: [source, backend-image, frontend-image]
