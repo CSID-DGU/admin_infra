@@ -28,6 +28,11 @@ closed=$(jq -cS '.+{"provi.dgu.ac.kr/upgrade-gate":"closed"}' <<<"$selector")
 crons=("$release-gpu-check" "$release-krb5-reconcile")
 
 svc_selector() { "${k[@]}" get service "$release" -o json | jq -cS '.spec.selector'; }
+fenced() {
+  [[ $(svc_selector) == "$closed" ]] || return 1
+  "${k[@]}" get endpointslices.discovery.k8s.io -l "kubernetes.io/service-name=$release" -o json |
+    jq -e 'all(.items[]; ((.endpoints // []) | length)==0)' >/dev/null
+}
 snapshot() {
   kubectl get pods --all-namespaces -o json | jq -cS --arg ns "$ns" --arg r "$release" '
     [.items[]|select(
@@ -72,7 +77,12 @@ jobs_done() {
   "${k[@]}" get jobs -o json | jq -e --arg p "$release-" --slurpfile ids "$work/job-uids.json" '
     all(.items[]|select((.metadata.name|startswith($p+"gpu-check-") or startswith($p+"krb5-reconcile-"))
       or (.metadata.uid as $id | $ids[0]|index($id)!=null));
-      any(.status.conditions[]?; (.type=="Complete" or .type=="Failed") and .status=="True"))' >/dev/null
+      any(.status.conditions[]?; (.type=="Complete" or .type=="Failed") and .status=="True"))' >/dev/null || return 1
+  "${k[@]}" get pods -o json | jq -e --arg p "$release-" --slurpfile ids "$work/job-uids.json" '
+    all(.items[]|select(any(.metadata.ownerReferences[]?; .kind=="Job" and
+      ((.name|startswith($p+"gpu-check-") or startswith($p+"krb5-reconcile-"))
+       or (.uid as $id | $ids[0]|index($id)!=null))));
+      .status.phase=="Succeeded" or .status.phase=="Failed")' >/dev/null
 }
 retire_crons() {
   # A standard Helm removal would garbage-collect in-flight Jobs. Orphan the
@@ -138,7 +148,7 @@ rollback() {
       # Only the original image could have accepted work during this step.
       ;;
     draining|canary|ready|opening)
-      if [[ $(svc_selector) != "$closed" ]]; then
+      if ! fenced; then
         echo "[ERROR] LAB Service is open or unknown. Inspect admissions before restoring an older controller." >&2
         return 1
       fi
@@ -146,7 +156,7 @@ rollback() {
       # reopened only after the old singleton is ready and all prior work has ended.
       retire_crons && wait_for idle || return 1
       "${h[@]}" rollback "$release" "$gate_revision" --wait --timeout 12m || return 1
-      [[ $(svc_selector) == "$closed" ]] && wait_for api_gone && wait_for idle || return 1
+      wait_for fenced && wait_for api_gone && wait_for idle || return 1
       "${k[@]}" rollout status "deployment/$release-controller" --timeout=5m || return 1
       ;;
     *) return 0 ;;
@@ -228,14 +238,14 @@ apply_stage() {
 phase=gating
 apply_stage gate "$work/gate-chart"
 gate_revision=$(latest)
-[[ $(svc_selector) == "$closed" ]]
+wait_for fenced
 wait_for api_gone
 phase=draining
 retire_crons
 wait_for idle
 phase=canary
 apply_stage canary "$work/closed-chart" "${new[@]}" "${canary[@]}"
-[[ $(svc_selector) == "$closed" ]]
+wait_for fenced
 workloads "$repo@$IMAGE_DIGEST"
 health true
 wait_for jobs_done
@@ -244,7 +254,7 @@ probe > "$work/post-probe.txt"
 cmp -s "$work/pre-probe.txt" "$work/post-probe.txt"
 phase=ready
 apply_stage ready "$work/closed-chart" "${new[@]}"
-[[ $(svc_selector) == "$closed" ]]
+wait_for fenced
 workloads "$repo@$IMAGE_DIGEST"
 health false
 active_crons "$repo@$IMAGE_DIGEST"

@@ -113,9 +113,10 @@ repo=config
 previous_digest=old
 h=(helm_mock)
 k=(kubectl_mock)
-svc_selector() { echo "$1"; }
-'''.replace('echo "$1"', 'echo ' + gate) + '''
-retire_crons() { echo drain; return DRAIN_STATUS; }
+gate_mode="$2"
+drain_status="$3"
+fenced() { test "$gate_mode" = closed; }
+retire_crons() { echo drain; return "$drain_status"; }
 wait_for() { echo "wait $1"; }
 helm_mock() { echo "$*"; }
 kubectl_mock() { true; }
@@ -125,7 +126,7 @@ public_health() { true; }
 snapshot() { true; }
 work="$1"
 rollback
-'''.replace("DRAIN_STATUS", "1" if fail_drain else "0"), "_", work],
+''', "_", work, gate, "1" if fail_drain else "0"],
                 text=True, capture_output=True)
             return result
 
@@ -144,3 +145,33 @@ rollback
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(r.stdout.index("wait idle"), r.stdout.index("rollback lab-config-server 19"))
         self.assertLess(r.stdout.index("wait api_gone"), r.stdout.index("rollback lab-config-server 18"))
+
+
+class JobDrainTest(unittest.TestCase):
+    def test_fail_closed_until_jobs_and_their_pods_finish(self):
+        body = SCRIPT[SCRIPT.index("jobs_done() {"):SCRIPT.index("retire_crons() {")]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            path.joinpath("job-uids.json").write_text(json.dumps(["legacy"]))
+            name = "lab-config-server-gpu-check-42"
+            job = {"metadata": {"uid": "legacy", "name": name}, "status": {"conditions": []}}
+            pod = {"metadata": {"ownerReferences": [{"kind": "Job", "uid": "legacy", "name": name}]},
+                   "status": {"phase": "Running"}}
+
+            def drained():
+                (path / "jobs.json").write_text(json.dumps({"items": [job]}))
+                (path / "pods.json").write_text(json.dumps({"items": [pod]}))
+                result = subprocess.run(["bash", "-eu", "-c", body + '''
+work="$1"
+release=lab-config-server
+k=(kubectl_mock)
+kubectl_mock() { cat "$work/$2.json"; }
+jobs_done
+''', "_", work], capture_output=True)
+                return result.returncode == 0
+
+            self.assertFalse(drained())
+            job["status"]["conditions"] = [{"type": "Complete", "status": "True"}]
+            self.assertFalse(drained())
+            pod["status"]["phase"] = "Succeeded"
+            self.assertTrue(drained())
