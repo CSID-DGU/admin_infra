@@ -22,10 +22,17 @@ def release(image):
     result = {}
     for key in (lab.API, lab.CONTROLLER, *lab.CRONS):
         kind, name = key
-        entries = [env("IMAGE_HELPER_IMAGE", image)]
+        entries = [
+            env("IMAGE_HELPER_IMAGE", image),
+            env("INFRA_NODES_JSON", json.dumps(lab.OLD_WORKERS, separators=(",", ":"))),
+        ]
         if key != lab.CRONS[0]:
+            entries.extend([
+                env("INFRA_AD_DC_NODES_JSON", json.dumps(lab.OLD_DIRECTORY, separators=(",", ":"))),
+                env("KRB5_KDC_HOSTS", lab.OLD_KDC),
+            ])
             entries += [env(k, "false" if k == "CONFIG_API_CANARY_ONLY" else "reviewed")
-                        for k in sorted(lab.GPU_ENV_ADDITIONS)]
+                        for k in sorted(lab.GPU_ENV_ADDITIONS) if k not in {entry["name"] for entry in entries}]
         template = {"spec": {"containers": [{"name": "config", "image": image, "env": entries}]}}
         workload = {"replicas": 1, "template": template}
         if kind == "CronJob":
@@ -33,6 +40,14 @@ def release(image):
         result[key] = {"kind": kind, "metadata": {"name": name}, "spec": workload}
     result["Service", lab.RELEASE] = {"kind": "Service", "metadata": {"name": lab.RELEASE},
                                       "spec": {"selector": {"app": lab.RELEASE}}}
+    result[lab.KRB5_CONFIG] = {
+        "kind": "ConfigMap", "metadata": {"name": lab.KRB5_CONFIG[1]},
+        "data": {"krb5.conf": f"kdc = {lab.OLD_KDC}\nadmin_server = {lab.OLD_KDC}\n"},
+    }
+    result[lab.PHASE7B_CONTRACT] = {
+        "kind": "ConfigMap", "metadata": {"name": lab.PHASE7B_CONTRACT[1]},
+        "data": {"storageHost": "storage", "excludedNodes": "lab5,lab10"},
+    }
     return result
 
 
@@ -41,16 +56,45 @@ class ManifestTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name)
-        self.values = {"api": {"canarySecretName": "known-secret", "canaryTokenKey": "token"},
-                       "phase7b": {"canary": {"username": "lab-canary", "cleanupNode": "lab4"}}}
+        self.values = {
+            "api": {"canarySecretName": "known-secret", "canaryTokenKey": "token"},
+            "phase7b": {"excludedNodes": ["lab5", "lab10"],
+                        "canary": {"username": "lab-canary", "cleanupNode": "lab4"}},
+            "cluster": {"ssh": {"nodes": copy.deepcopy(lab.OLD_WORKERS)},
+                        "adSsh": {"nodes": copy.deepcopy(lab.OLD_DIRECTORY)}},
+            "krb5": {"kdcHosts": [lab.OLD_KDC], "adminServer": lab.OLD_KDC},
+            "image": {"tag": "0" * 40, "digest": "sha256:" + "0" * 64},
+            "nfs": {},
+        }
+        self.target_values = copy.deepcopy(self.values)
+        self.target_values["cluster"]["ssh"]["nodes"] = copy.deepcopy(lab.TARGET_WORKERS)
+        self.target_values["cluster"]["adSsh"]["nodes"] = copy.deepcopy(lab.TARGET_DIRECTORY)
+        self.target_values["krb5"] = {"kdcHosts": [lab.TARGET_KDC], "adminServer": lab.TARGET_KDC}
+        self.target_values["phase7b"]["excludedNodes"] = []
+        self.target_values["image"] = {"tag": "1" * 40, "digest": "sha256:" + "1" * 64}
+        self.target_values["nfs"]["homeMountSource"] = "source"
         self.path.joinpath("values.json").write_text(json.dumps(self.values))
+        self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
         base, target = release("old"), release("new")
         for key in (lab.API, lab.CONTROLLER, *lab.CRONS):
             entries = lab.container(target[key])["env"]
-            entries.extend([env("DECS_EXPECTED_HOME_SOURCE", "source"), env("EXCLUDED_PLACEMENT_NODES", "lab5,lab10")])
             if key == lab.CRONS[0]:
                 common = lab.environment(lab.container(target[lab.API]))
-                entries.extend(copy.deepcopy(common[k]) for k in sorted(lab.GPU_ENV_ADDITIONS))
+                entries.extend(copy.deepcopy(common[k]) for k in sorted(lab.GPU_ENV_ADDITIONS)
+                               if k not in {entry["name"] for entry in entries})
+            changed = lab.environment(lab.container(target[key]))
+            changed["INFRA_NODES_JSON"]["value"] = json.dumps(
+                lab.TARGET_WORKERS, separators=(",", ":"), sort_keys=True)
+            changed["INFRA_AD_DC_NODES_JSON"]["value"] = json.dumps(
+                lab.TARGET_DIRECTORY, separators=(",", ":"), sort_keys=True)
+            changed["KRB5_KDC_HOSTS"]["value"] = lab.TARGET_KDC
+            entries.extend([env("DECS_EXPECTED_HOME_SOURCE", "source"), env("EXCLUDED_PLACEMENT_NODES", "")])
+        target[lab.KRB5_CONFIG]["data"]["krb5.conf"] = (
+            f"kdc = {lab.TARGET_KDC}\nadmin_server = {lab.TARGET_KDC}\n")
+        target[lab.PHASE7B_CONTRACT]["data"].update({
+            "directoryUser": "lab-directory-helper", "directoryName": "lab-ad1",
+            "directoryHost": lab.TARGET_KDC, "directoryPort": "22", "excludedNodes": "",
+        })
         canary = lab.gated(target)
         for key in lab.CRONS:
             del canary[key]
@@ -96,6 +140,73 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unreviewed change"):
             self.validate()
 
+    def test_additive_configmap_data_is_rejected(self):
+        for stage in ("target", "ready", "canary"):
+            self.manifests[stage][lab.PHASE7B_CONTRACT]["data"]["unexpected"] = "drift"
+        with self.assertRaisesRegex(ValueError, "unreviewed change"):
+            self.validate()
+
+    def test_target_values_additive_drift_is_rejected(self):
+        self.target_values["unexpected"] = {"enabled": True}
+        self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
+        with self.assertRaisesRegex(ValueError, "target values"):
+            self.validate()
+
+    def test_target_worker_inventory_must_be_exact(self):
+        self.target_values["cluster"]["ssh"]["nodes"].append(
+            {"name": "lab11", "host": "192.0.2.11", "port": 8091})
+        self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
+        with self.assertRaisesRegex(ValueError, "target values"):
+            self.validate()
+
+    def test_old_directory_profile_must_be_exact(self):
+        self.values["cluster"]["adSsh"]["nodes"][0]["host"] = "192.0.2.12"
+        self.path.joinpath("values.json").write_text(json.dumps(self.values))
+        with self.assertRaisesRegex(ValueError, "old directory"):
+            self.validate()
+
+
+class ScriptContractTest(unittest.TestCase):
+    def test_worker_dependent_probe_is_not_reachable(self):
+        for forbidden in ("phase7b_dependency_probe.py", "lab-node-v1", "audit-runtime"):
+            self.assertNotIn(forbidden, SCRIPT)
+
+    def test_management_probe_keeps_the_storage_control_path(self):
+        self.assertIn('os.environ["NAS_SSH_HOST"]', SCRIPT)
+        self.assertIn('os.environ["NAS_SSH_PORT"]', SCRIPT)
+        self.assertIn('"lab-storage-v1"', SCRIPT)
+
+    def test_already_target_state_is_not_certified_as_a_successful_rerun(self):
+        branch = SCRIPT[SCRIPT.index('if [[ $tag == "$SOURCE_SHA"'):SCRIPT.index(
+            '[[ $tag == "$previous_source"')]
+        self.assertIn("cannot certify a prior partial run", branch)
+        self.assertIn("exit 1", branch)
+        self.assertNotIn("exit 0", branch)
+
+    def test_new_ad_and_kdc_are_proven_before_plan_or_any_apply(self):
+        semantic = 'ad_kdc_semantic_probe old > "$work/pre-semantic-probe.txt"'
+        plan_exit = 'if [[ $mode == --plan ]]'
+        first_apply = 'apply_stage gate "$work/gate-chart" "$work/values.json"'
+        self.assertIn(semantic, SCRIPT)
+        self.assertLess(SCRIPT.index(semantic), SCRIPT.index(plan_exit))
+        self.assertLess(SCRIPT.index(semantic), SCRIPT.index(first_apply))
+
+    def test_legacy_exclusion_env_is_absent_but_target_is_empty(self):
+        self.assertIn('or "EXCLUDED_PLACEMENT_NODES" in os.environ', SCRIPT)
+        self.assertIn('os.environ.get("EXCLUDED_PLACEMENT_NODES") != ""', SCRIPT)
+
+    def test_semantic_identity_uses_runtime_uid_range_and_exact_principal(self):
+        self.assertIn('uid_min = int(os.environ["UID_MIN"])', SCRIPT)
+        self.assertIn('uid_max = int(os.environ["UID_MAX"])', SCRIPT)
+        self.assertIn('lab-directory-v1 await-replicated {name} {uid}', SCRIPT)
+        self.assertNotIn('lab-directory-v1 verify-existing', SCRIPT)
+        self.assertIn('principals != {f"{name}@LAB.DECS.INTERNAL"}', SCRIPT)
+        self.assertNotIn('10000 <= uid < 20000', SCRIPT)
+
+    def test_semantic_probe_redacts_unexpected_exceptions(self):
+        self.assertIn('sys.excepthook = redacted_exception', SCRIPT)
+        self.assertIn('PHASE7B_AD_KDC_SEMANTIC_PROBE=failed', SCRIPT)
+
 
 class RecoveryTest(unittest.TestCase):
     def run_rollback(self, gate, fail_drain=False):
@@ -124,7 +235,7 @@ kubectl_mock() { true; }
 workloads() { true; }
 active_crons() { true; }
 public_health() { true; }
-probe() { true; }
+management_probe() { true; }
 snapshot() { true; }
 work="$1"
 rollback

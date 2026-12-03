@@ -2,6 +2,7 @@
 """Bound the one-time LAB release delta, including each intermediate Helm revision."""
 import copy
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -9,6 +10,27 @@ RELEASE = "lab-config-server"
 API = ("Deployment", RELEASE)
 CONTROLLER = ("Deployment", RELEASE + "-controller")
 CRONS = [("CronJob", RELEASE + "-" + n) for n in ("gpu-check", "krb5-reconcile")]
+KRB5_CONFIG = ("ConfigMap", RELEASE + "-krb5")
+PHASE7B_CONTRACT = ("ConfigMap", RELEASE + "-phase7b-contract")
+OLD_KDC = "100.100.100.102"
+TARGET_KDC = "192.168.1.197"
+OLD_WORKERS = [
+    {"name": "lab1", "host": "192.168.1.11", "port": 8081},
+    {"name": "lab2", "host": "192.168.1.12", "port": 8082},
+    {"name": "lab3", "host": "192.168.1.13", "port": 8083},
+    {"name": "lab4", "host": "192.168.1.14", "port": 8084},
+    {"name": "lab6", "host": "192.168.1.16", "port": 8086},
+    {"name": "lab7", "host": "192.168.1.17", "port": 8087},
+    {"name": "lab8", "host": "192.168.1.18", "port": 8088},
+    {"name": "lab9", "host": "192.168.1.19", "port": 8089},
+]
+TARGET_WORKERS = OLD_WORKERS[:4] + [
+    {"name": "lab5", "host": "192.168.1.15", "port": 8085},
+] + OLD_WORKERS[4:] + [
+    {"name": "lab10", "host": "192.168.1.110", "port": 8090},
+]
+OLD_DIRECTORY = [{"name": "lab-directory-1", "host": "192.168.1.12", "port": 8082}]
+TARGET_DIRECTORY = [{"name": "lab-ad1", "host": TARGET_KDC, "port": 22}]
 # The GPU cron adopted main.py's standard environment in the reviewed chart.
 GPU_ENV_ADDITIONS = set("""
 ACCOUNT_PREFIX CONFIG_API_CANARY_ONLY CONFIG_API_MAINTENANCE CONFIG_API_READ_ONLY
@@ -78,16 +100,40 @@ def validate_canary(target, canary, values):
     check(expected == canary, "unexpected change in canary revision")
 
 
+def validate_values(old, target, source):
+    check(old["cluster"]["ssh"]["nodes"] == OLD_WORKERS, "old worker inventory changed")
+    check(old["cluster"]["adSsh"]["nodes"] == OLD_DIRECTORY, "old directory endpoint changed")
+    check(old["krb5"]["kdcHosts"] == [OLD_KDC] and old["krb5"]["adminServer"] == OLD_KDC,
+          "old KDC profile changed")
+    check(old["phase7b"]["excludedNodes"] == ["lab5", "lab10"], "old exclusions changed")
+    expected = copy.deepcopy(old)
+    # The workflow separately binds these fields to SOURCE_SHA/IMAGE_DIGEST.
+    check(re.fullmatch(r"[0-9a-f]{40}", target["image"]["tag"]), "target image tag is invalid")
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", target["image"]["digest"]), "target image digest is invalid")
+    expected["image"]["tag"] = target["image"]["tag"]
+    expected["image"]["digest"] = target["image"]["digest"]
+    expected["nfs"]["homeMountSource"] = source
+    expected["cluster"]["ssh"]["nodes"] = TARGET_WORKERS
+    expected["cluster"]["adSsh"]["nodes"] = TARGET_DIRECTORY
+    expected["krb5"]["kdcHosts"] = [TARGET_KDC]
+    expected["krb5"]["adminServer"] = TARGET_KDC
+    expected["phase7b"]["excludedNodes"] = []
+    check(expected == target, "target values contain an unreviewed change")
+
+
 def validate(work, old_image, image, source):
     def read(name):
         return indexed(json.loads((work / (name + ".json")).read_text()))
 
+    old_values = json.loads((work / "values.json").read_text())
+    target_values = json.loads((work / "target-values.json").read_text())
+    validate_values(old_values, target_values, source)
     old, target = read("old"), read("target")
     check(old == read("stored"), "stored release differs from the pinned chart and values")
     check(old.keys() == target.keys(), "resource set changed")
     check(gated(old, stop_api=True) == read("gate"), "unexpected admission/drain changes")
     check(gated(target) == read("ready"), "unexpected gated active revision")
-    validate_canary(target, read("canary"), json.loads((work / "values.json").read_text()))
+    validate_canary(target, read("canary"), target_values)
     expected = copy.deepcopy(old)
     api_env = environment(container(target[API]))
     for key in (API, CONTROLLER, *CRONS):
@@ -95,15 +141,43 @@ def validate(work, old_image, image, source):
         check(c["image"] == old_image and candidate["image"] == image, "unexpected workload image")
         env = environment(c)
         check(env["IMAGE_HELPER_IMAGE"]["value"] == old_image, "unexpected helper image")
+        check("DECS_EXPECTED_HOME_SOURCE" not in env, "unexpected old home source")
+        check("EXCLUDED_PLACEMENT_NODES" not in env, "unexpected old exclusion environment")
+        if key != CRONS[0]:
+            check(json.loads(env["INFRA_NODES_JSON"]["value"]) == OLD_WORKERS,
+                  "unexpected old worker environment")
+            check(json.loads(env["INFRA_AD_DC_NODES_JSON"]["value"]) == OLD_DIRECTORY,
+                  "unexpected old directory environment")
+            check(env["KRB5_KDC_HOSTS"]["value"] == OLD_KDC, "unexpected old KDC environment")
         env["IMAGE_HELPER_IMAGE"]["value"] = image
-        for name, value in (("DECS_EXPECTED_HOME_SOURCE", source), ("EXCLUDED_PLACEMENT_NODES", "lab5,lab10")):
-            env[name] = {"name": name, "value": value}
         if key == CRONS[0]:
             for name in GPU_ENV_ADDITIONS:
                 check(name not in env, "unexpected previous GPU environment")
                 env[name] = api_env[name]
+        for name, value in (
+            ("DECS_EXPECTED_HOME_SOURCE", source),
+            ("EXCLUDED_PLACEMENT_NODES", ""),
+            ("INFRA_NODES_JSON", json.dumps(TARGET_WORKERS, separators=(",", ":"), sort_keys=True)),
+            ("INFRA_AD_DC_NODES_JSON", json.dumps(TARGET_DIRECTORY, separators=(",", ":"), sort_keys=True)),
+            ("KRB5_KDC_HOSTS", TARGET_KDC),
+        ):
+            env[name] = {"name": name, "value": value}
         check(env == environment(candidate), "unexpected change to " + key[1] + " environment")
         c["image"], c["env"] = image, candidate["env"]
+
+    old_krb5 = expected[KRB5_CONFIG]["data"]["krb5.conf"]
+    check(old_krb5.count(OLD_KDC) == 2 and TARGET_KDC not in old_krb5,
+          "old rendered KDC ConfigMap changed")
+    expected[KRB5_CONFIG]["data"]["krb5.conf"] = old_krb5.replace(OLD_KDC, TARGET_KDC)
+    contract = expected[PHASE7B_CONTRACT]["data"]
+    check(contract.get("excludedNodes") == "lab5,lab10", "old rendered exclusions changed")
+    contract.update({
+        "directoryUser": "lab-directory-helper",
+        "directoryName": "lab-ad1",
+        "directoryHost": TARGET_KDC,
+        "directoryPort": "22",
+        "excludedNodes": "",
+    })
     check(expected == target, "unreviewed change in final release")
 
 
