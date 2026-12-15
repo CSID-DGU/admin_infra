@@ -446,7 +446,7 @@ jq -e '.cluster.id=="lab" and .verifyMode=="full" and .lab.lifecycleDependencies
        .api.readOnly==false and .api.maintenance==false and .api.canaryOnly==false and .controller.enabled==true and .controller.replicas==1 and
        .cronjobs.gpuCheck.enabled and .cronjobs.krb5Reconcile.enabled and (.cronjobs.gpuCheck.suspend!=true) and (.cronjobs.krb5Reconcile.suspend!=true) and
        .kubeShare.claimName=="lab-config-ledger" and .imageStore.claimName=="lab-config-image-store" and
-       .nfs.server=="100.100.100.100" and .nfs.userSharePath=="/294t/dcloud/share/user-share" and
+       .nfs.server=="lab-storage.lab.decs.internal" and .nfs.userSharePath=="/294t/dcloud/share/user-share" and
        .infra.adminBeInternalUrl=="http://192.168.1.199:30083"' "$work/values.json" >/dev/null
 tag=$(jq -er .image.tag "$work/values.json")
 digest=$(jq -er .image.digest "$work/values.json")
