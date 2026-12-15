@@ -254,6 +254,10 @@ class ScriptContractTest(unittest.TestCase):
         self.assertIn('os.environ["NAS_SSH_PORT"]', SCRIPT)
         self.assertIn('"lab-storage-v1"', SCRIPT)
 
+    def test_active_nfs_server_uses_the_canonical_storage_name(self):
+        self.assertIn('.nfs.server=="lab-storage.lab.decs.internal"', SCRIPT)
+        self.assertNotIn('.nfs.server=="100.100.100.100"', SCRIPT)
+
     def test_already_target_state_is_not_certified_as_a_successful_rerun(self):
         branch = SCRIPT[SCRIPT.index('if [[ $tag == "$SOURCE_SHA"'):SCRIPT.index(
             'jq -e --argjson workers')]
