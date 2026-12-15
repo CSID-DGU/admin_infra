@@ -4,6 +4,8 @@
 
 `deploy-master-admin-active.yaml`은 현재 ACTIVE Admin을 재현하기 위한 수동 배포 경로다. PR 또는 `main` merge만으로는 배포하지 않는다. `deploy`는 보호된 `master-admin-image-publish` environment 승인 후에만 GitHub-hosted runner가 private BE/FE 소스를 빌드해 외부 Docker Hub에 게시하고, 별도 `master-admin-active` environment 승인 후 전용 Master runner만 Helm upgrade를 수행한다. `probe`는 이미지를 게시하지 않는다.
 
+비밀값 없는 Git 정본은 2026-12-15에 검증한 Helm revision 42와 동일하다. 이 기준선은 BE `490a6166953e5e3601c4096c8903f5215a30767b`, FE `b4285ee46900f4ac3dba74a51acb847ee0450388`, chart provenance `f82a75f870c40d409903456d9e441df547c69579`, ACTIVE application Secret 이름 `master-admin-be-config-active-inquiry-form-v5`를 고정한다. 데이터스토어 provenance와 restore receipt는 애플리케이션 배포로 변경하지 않는다.
+
 이 경로를 최초 사용하기 전에는 아래 GitHub 운영 설정을 별도로 완료하고 증적해야 한다. 저장소 코드만 merge해도 이 설정은 자동으로 바뀌지 않는다.
 
 1. `provi-master-deploy` runner group의 repository/workflow allowlist를 `deploy-master-admin-active.yaml@refs/heads/main`으로 제한한다.
@@ -41,7 +43,7 @@ FE 기본 `nginx.conf`의 FARM 서비스 주소는 이미지 build 전에 정확
 
 ## FARM Config Server 주소 변경
 
-`config`는 현재 release의 chart·BE·FE SHA와 이미지 digest를 재사용한다. `master-admin-be-config-active-farm-url-v4`는 이전 v3 설정에서 `provi.clusters.FARM.base-url`만 `http://192.168.2.198:30482`로 변경한 immutable Secret이다. `master-admin-active` environment의 `MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256`로 v4를 검증하고, v3에서 전환할 때는 기존 해시와 설정 차이도 확인한다. v3는 롤백용으로 보존한다.
+`config`는 현재 release의 chart·BE·FE SHA와 이미지 digest를 재사용한다. 현재 ACTIVE 애플리케이션 Secret은 `master-admin-be-config-active-inquiry-form-v5`다. `master-admin-active` environment의 기존 호환 변수 `MASTER_ADMIN_APPLICATION_V4_SECRET_DATA_SHA256`에는 현재 v5 Secret `.data`의 정규화 SHA-256을 등록해 값 자체를 GitHub나 Helm으로 옮기지 않고 live identity만 검증한다. v3/v4 Secret은 과거 롤백 증거로만 보존하며 일반 deploy의 시작점으로 사용하지 않는다.
 
 같은 소스로 `config`를 수동 실행하면 기존 매니페스트와 목표 매니페스트에서 BE의 세 Secret 참조만 달라야 한다. 회수·생성 작업은 BE가 다시 연결되면 자동 진행될 수 있다. 적용 후 FARM 작업 등록·결과와 신청 상태를 확인한다.
 

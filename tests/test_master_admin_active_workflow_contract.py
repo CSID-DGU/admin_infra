@@ -130,7 +130,12 @@ class MasterAdminActiveWorkflowContractTests(unittest.TestCase):
 
     def test_active_values_bind_lab_farm_and_datastore_source_of_truth(self):
         for literal in (
-            "applicationSecretName: master-admin-be-config-active-farm-url-v4",
+            "applicationSecretName: master-admin-be-config-active-inquiry-form-v5",
+            "infraSha: f82a75f870c40d409903456d9e441df547c69579",
+            "backendSha: 490a6166953e5e3601c4096c8903f5215a30767b",
+            "frontendSha: b4285ee46900f4ac3dba74a51acb847ee0450388",
+            "digest: sha256:8231a8e680999f8334a14c3f1df661d93313cfdc7db6f6ac8dee67759da355b0",
+            "digest: sha256:21e190e75151bd95bdae11c170a8ffaf5f5b3a5b925c1e02e4e143a337d39a41",
             "secretName: master-admin-farm-readonly",
             "secretName: master-admin-lab-readonly",
             "mountPath: /etc/provi/kubeconfigs/lab-readonly.yaml",

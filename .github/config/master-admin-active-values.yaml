@@ -12,12 +12,12 @@ activation:
   confirmSingleWriter: true
 
 provenance:
-  infraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584
+  infraSha: f82a75f870c40d409903456d9e441df547c69579
   # 애플리케이션 chart revision을 갱신해도 MySQL/Redis Pod template은 현재
   # 검증된 provenance를 유지한다. 이 값은 별도 데이터스토어 변경 때만 바꾼다.
   datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584
-  backendSha: 64af7da39a4673b6ee76dff55392ab9f3d1393d7
-  frontendSha: fd41382d38588f863fc8ff3e9b482080f835c4ed
+  backendSha: 490a6166953e5e3601c4096c8903f5215a30767b
+  frontendSha: b4285ee46900f4ac3dba74a51acb847ee0450388
 
 adminBackend:
   replicas: 1
@@ -28,9 +28,9 @@ adminBackend:
   prometheusBaseUrl: http://master-monitoring-prometheus.provi-monitoring.svc.cluster.local:9090
   image:
     repository: docker.io/dguailab/admin-prod-master
-    digest: sha256:dfcc03ecb5c2c067e87c275ce236a6855bf1c5931359fd0e0ea1045249238a9d
+    digest: sha256:8231a8e680999f8334a14c3f1df661d93313cfdc7db6f6ac8dee67759da355b0
     pullPolicy: IfNotPresent
-  applicationSecretName: master-admin-be-config-active-farm-url-v4
+  applicationSecretName: master-admin-be-config-active-inquiry-form-v5
   farmReadOnlyCredential:
     enabled: true
     secretName: master-admin-farm-readonly
@@ -53,7 +53,7 @@ adminFrontend:
   replicas: 1
   image:
     repository: docker.io/dguailab/ailab-frontend-master
-    digest: sha256:39240ab2971a2582513888fa52388034446a43e02cec1acad5c5c12aa757489d
+    digest: sha256:21e190e75151bd95bdae11c170a8ffaf5f5b3a5b925c1e02e4e143a337d39a41
     pullPolicy: IfNotPresent
   resources:
     requests:
