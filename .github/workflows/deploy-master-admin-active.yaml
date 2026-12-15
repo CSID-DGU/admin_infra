@@ -48,7 +48,7 @@ env:
   MASTER_RELEASE: master-admin
   ACTIVE_VALUES: .github/config/master-admin-active-values.yaml
   PREVIOUS_APPLICATION_SECRET: master-admin-be-config-active-lab-slack-v3
-  APPLICATION_SECRET: ${{ inputs.action == 'adopt' && 'master-admin-be-config-active-lab-slack-v3' || 'master-admin-be-config-active-farm-url-v4' }}
+  APPLICATION_SECRET: ${{ inputs.action == 'adopt' && 'master-admin-be-config-active-lab-slack-v3' || 'master-admin-be-config-active-inquiry-form-v5' }}
   DATABASE_SECRET: master-admin-database
   FARM_READONLY_SECRET: master-admin-farm-readonly
   LAB_READONLY_SECRET: master-admin-lab-readonly
@@ -134,7 +134,7 @@ jobs:
           test -f "$values"
           test "$(grep -Ec '^dataMode: ACTIVE$' "$values")" = 1
           test "$(grep -Ec '^runtimeMode: ACTIVE$' "$values")" = 1
-          test "$(grep -Ec '^  applicationSecretName: master-admin-be-config-active-farm-url-v4$' "$values")" = 1
+          test "$(grep -Ec '^  applicationSecretName: master-admin-be-config-active-inquiry-form-v5$' "$values")" = 1
           test "$(grep -Ec '^    secretName: master-admin-lab-readonly$' "$values")" = 1
           test "$(grep -Ec '^  datastoreInfraSha: ff1e93176f136da74b9c26ad493e2ae50ad3e584$' "$values")" = 1
           if grep -Eq '^[[:space:]]*kind:[[:space:]]*Secret([[:space:]]|$)' "$values"; then
