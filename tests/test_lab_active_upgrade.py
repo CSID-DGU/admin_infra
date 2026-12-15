@@ -186,13 +186,15 @@ class SteadyManifestTest(unittest.TestCase):
         self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
 
         old = release("old")
+        for kind, name in lab.CANARY_DISABLED_RESOURCES:
+            old[kind, name] = {"kind": kind, "metadata": {"name": name}, "spec": {}}
         target = copy.deepcopy(old)
         for key in (lab.API, lab.CONTROLLER, *lab.CRONS):
             candidate = lab.container(target[key])
             candidate["image"] = "new"
             lab.environment(candidate)["IMAGE_HELPER_IMAGE"]["value"] = "new"
         canary = lab.gated(target)
-        for key in lab.CRONS:
+        for key in (*lab.CRONS, *lab.CANARY_DISABLED_RESOURCES):
             del canary[key]
         for key in (lab.API, lab.CONTROLLER):
             candidate = lab.container(canary[key])

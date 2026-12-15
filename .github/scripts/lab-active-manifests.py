@@ -10,6 +10,12 @@ RELEASE = "lab-config-server"
 API = ("Deployment", RELEASE)
 CONTROLLER = ("Deployment", RELEASE + "-controller")
 CRONS = [("CronJob", RELEASE + "-" + n) for n in ("gpu-check", "krb5-reconcile")]
+CANARY_DISABLED_RESOURCES = [
+    ("ClusterRole", RELEASE + "-disk-stats"),
+    ("ClusterRoleBinding", RELEASE + "-disk-stats"),
+    ("Secret", RELEASE + "-disk-stats-token"),
+    ("ServiceAccount", RELEASE + "-disk-stats"),
+]
 KRB5_CONFIG = ("ConfigMap", RELEASE + "-krb5")
 PHASE7B_CONTRACT = ("ConfigMap", RELEASE + "-phase7b-contract")
 OLD_KDC = "100.100.100.102"
@@ -49,6 +55,31 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def first_difference(left, right, path="$"):
+    """Return only the first differing path so diagnostics never print values."""
+    if type(left) is not type(right):
+        return path
+    if isinstance(left, dict):
+        if set(left) != set(right):
+            missing = sorted(set(left) - set(right), key=str)
+            extra = sorted(set(right) - set(left), key=str)
+            return f"{path}.keys(missing={missing},extra={extra})"
+        for key in sorted(left):
+            difference = first_difference(left[key], right[key], f"{path}.{key}")
+            if difference:
+                return difference
+        return None
+    if isinstance(left, list):
+        if len(left) != len(right):
+            return path
+        for index, (left_item, right_item) in enumerate(zip(left, right)):
+            difference = first_difference(left_item, right_item, f"{path}[{index}]")
+            if difference:
+                return difference
+        return None
+    return None if left == right else path
+
+
 def indexed(entries):
     objects = {(o["kind"], o["metadata"]["name"]): o for o in entries}
     check(len(objects) == len(entries), "duplicate chart resource")
@@ -80,8 +111,8 @@ def environment(c):
 
 def validate_canary(target, canary, values):
     expected = gated(target)
-    for key in CRONS:
-        del expected[key]
+    for key in (*CRONS, *CANARY_DISABLED_RESOURCES):
+        expected.pop(key, None)
     for key in (API, CONTROLLER):
         c = container(expected[key])
         env = environment(c)
@@ -97,7 +128,8 @@ def validate_canary(target, canary, values):
         candidate = container(canary[key])
         check(env == environment(candidate), "unexpected canary environment")
         c["env"] = candidate["env"]
-    check(expected == canary, "unexpected change in canary revision")
+    check(expected == canary,
+          "unexpected change in canary revision at " + str(first_difference(expected, canary)))
 
 
 def validate_values(old, target, source):
