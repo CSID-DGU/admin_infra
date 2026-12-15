@@ -51,3 +51,12 @@ class LabActivationWorkflowTest(unittest.TestCase):
         assert 'test "$BUILT_IMAGE_DIGEST" = "$EXPECTED_IMAGE_DIGEST" || {' in contract
         assert "provi-lab-mgmt-deploy" not in contract
         assert source.index("  image_contract:") < source.index("      group: provi-lab-mgmt-deploy")
+
+
+    def test_active_upgrade_runs_read_only_plan_before_apply(self):
+        source = WORKFLOW.read_text()
+        plan = "upgrade-active-lab-config.sh --plan"
+        apply = "upgrade-active-lab-config.sh --apply"
+        assert plan in source
+        assert apply in source
+        assert source.index(plan) < source.index(apply)

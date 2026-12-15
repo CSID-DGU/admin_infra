@@ -166,6 +166,84 @@ class ManifestTest(unittest.TestCase):
             self.validate()
 
 
+class SteadyManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.values = {
+            "api": {"canarySecretName": "known-secret", "canaryTokenKey": "token"},
+            "phase7b": {"canary": {"username": "lab-canary", "cleanupNode": "lab4"}},
+            "image": {"tag": "0" * 40, "digest": "sha256:" + "0" * 64},
+            "nfs": {"homeMountSource": "source"},
+        }
+        self.target_values = copy.deepcopy(self.values)
+        self.target_values["image"] = {
+            "tag": "1" * 40,
+            "digest": "sha256:" + "1" * 64,
+        }
+        self.path.joinpath("values.json").write_text(json.dumps(self.values))
+        self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
+
+        old = release("old")
+        target = copy.deepcopy(old)
+        for key in (lab.API, lab.CONTROLLER, *lab.CRONS):
+            candidate = lab.container(target[key])
+            candidate["image"] = "new"
+            lab.environment(candidate)["IMAGE_HELPER_IMAGE"]["value"] = "new"
+        canary = lab.gated(target)
+        for key in lab.CRONS:
+            del canary[key]
+        for key in (lab.API, lab.CONTROLLER):
+            candidate = lab.container(canary[key])
+            environment = lab.environment(candidate)
+            environment["CONFIG_API_CANARY_ONLY"]["value"] = "true"
+            environment["PHASE7B_CANARY_USERNAME"] = {
+                "name": "PHASE7B_CANARY_USERNAME", "value": "lab-canary"}
+            environment["PHASE7B_CANARY_CLEANUP_NODE"] = {
+                "name": "PHASE7B_CANARY_CLEANUP_NODE", "value": "lab4"}
+            environment["CONFIG_API_CANARY_TOKEN"] = {
+                "name": "CONFIG_API_CANARY_TOKEN", "valueFrom": {
+                    "secretKeyRef": {"name": "known-secret", "key": "token"}}}
+            candidate["env"] = list(environment.values())
+        self.manifests = {
+            "old": old,
+            "stored": copy.deepcopy(old),
+            "gate": lab.gated(old, True),
+            "target": target,
+            "canary": canary,
+            "ready": lab.gated(target),
+        }
+
+    def validate(self):
+        for name, objects in self.manifests.items():
+            self.path.joinpath(name + ".json").write_text(json.dumps(list(objects.values())))
+        lab.validate_steady(self.path, "old", "new", "source")
+
+    def test_only_image_change_is_allowed(self):
+        self.validate()
+
+    def test_non_image_value_change_is_rejected(self):
+        self.target_values["phase7b"]["unexpected"] = True
+        self.path.joinpath("target-values.json").write_text(json.dumps(self.target_values))
+        with self.assertRaisesRegex(ValueError, "non-image change"):
+            self.validate()
+
+    def test_non_image_environment_change_is_rejected(self):
+        for stage in ("target", "ready", "canary"):
+            for key in (lab.API, lab.CONTROLLER, *lab.CRONS):
+                if key in self.manifests[stage]:
+                    lab.container(self.manifests[stage][key])["env"].append(
+                        {"name": "UNREVIEWED", "value": "1"})
+        with self.assertRaisesRegex(ValueError, "environment changed"):
+            self.validate()
+
+    def test_live_manifest_must_match_target_chart_with_live_values(self):
+        self.manifests["stored"][lab.API]["metadata"]["unexpected"] = "drift"
+        with self.assertRaisesRegex(ValueError, "stored release differs"):
+            self.validate()
+
+
 class ScriptContractTest(unittest.TestCase):
     def test_worker_dependent_probe_is_not_reachable(self):
         for forbidden in ("phase7b_dependency_probe.py", "lab-node-v1", "audit-runtime"):
@@ -178,13 +256,13 @@ class ScriptContractTest(unittest.TestCase):
 
     def test_already_target_state_is_not_certified_as_a_successful_rerun(self):
         branch = SCRIPT[SCRIPT.index('if [[ $tag == "$SOURCE_SHA"'):SCRIPT.index(
-            '[[ $tag == "$previous_source"')]
+            'jq -e --argjson workers')]
         self.assertIn("cannot certify a prior partial run", branch)
         self.assertIn("exit 1", branch)
         self.assertNotIn("exit 0", branch)
 
     def test_new_ad_and_kdc_are_proven_before_plan_or_any_apply(self):
-        semantic = 'ad_kdc_semantic_probe old > "$work/pre-semantic-probe.txt"'
+        semantic = 'ad_kdc_semantic_probe target > "$work/pre-semantic-probe.txt"'
         plan_exit = 'if [[ $mode == --plan ]]'
         first_apply = 'apply_stage gate "$work/gate-chart" "$work/values.json"'
         self.assertIn(semantic, SCRIPT)
