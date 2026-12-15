@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-time upgrade from the reviewed ACTIVE LAB revision. Keep every admitted
-# operation on the old singleton controller until the public Service is fenced.
+# Repeatable upgrade of an existing ACTIVE LAB revision. Keep every admitted
+# operation on the current singleton controller until the public Service is fenced.
 set -euo pipefail
 umask 077
 mode=${1:?expected --plan or --apply}
@@ -8,13 +8,10 @@ mode=${1:?expected --plan or --apply}
 script=$(cd "$(dirname "$0")" && pwd)
 ns=ailab-operation
 release=lab-config-server
-previous_source=509958d80b117b22ccc23faac10c223f8da3a818
-previous_digest=sha256:3c8e0fb5294008bd482488d9a241da3531189b6750b895533f073aa7c744cb16
+previous_digest=
 source_mount=lab-storage.lab.decs.internal:/294t/dcloud/share/user-share
 repo=dguailab/config-server-exp
-old_workers='[{"name":"lab1","host":"192.168.1.11","port":8081},{"name":"lab2","host":"192.168.1.12","port":8082},{"name":"lab3","host":"192.168.1.13","port":8083},{"name":"lab4","host":"192.168.1.14","port":8084},{"name":"lab6","host":"192.168.1.16","port":8086},{"name":"lab7","host":"192.168.1.17","port":8087},{"name":"lab8","host":"192.168.1.18","port":8088},{"name":"lab9","host":"192.168.1.19","port":8089}]'
 target_workers='[{"name":"lab1","host":"192.168.1.11","port":8081},{"name":"lab2","host":"192.168.1.12","port":8082},{"name":"lab3","host":"192.168.1.13","port":8083},{"name":"lab4","host":"192.168.1.14","port":8084},{"name":"lab5","host":"192.168.1.15","port":8085},{"name":"lab6","host":"192.168.1.16","port":8086},{"name":"lab7","host":"192.168.1.17","port":8087},{"name":"lab8","host":"192.168.1.18","port":8088},{"name":"lab9","host":"192.168.1.19","port":8089},{"name":"lab10","host":"192.168.1.110","port":8090}]'
-old_directory='[{"name":"lab-directory-1","host":"192.168.1.12","port":8082}]'
 target_directory='[{"name":"lab-ad1","host":"192.168.1.197","port":22}]'
 [[ ${SOURCE_SHA:?} =~ ^[0-9a-f]{40}$ && ${IMAGE_DIGEST:?} =~ ^sha256:[0-9a-f]{64}$ ]]
 [[ $(git -C proposed rev-parse HEAD) == "$SOURCE_SHA" ]]
@@ -25,8 +22,8 @@ work=$(mktemp -d)
 phase=preflight
 revision=
 gate_revision=
-oldchart="$work/previous/config-server/Chart"
 newchart=proposed/config-server/Chart
+oldchart=$newchart
 selector='{"app.kubernetes.io/component":"api","app.kubernetes.io/instance":"lab-config-server","app.kubernetes.io/name":"containerssh-config-server"}'
 closed=$(jq -cS '.+{"provi.dgu.ac.kr/upgrade-gate":"closed"}' <<<"$selector")
 crons=("$release-gpu-check" "$release-krb5-reconcile")
@@ -38,7 +35,7 @@ fenced() {
     jq -e 'all(.items[]; ((.endpoints // []) | length)==0)' >/dev/null
 }
 snapshot() {
-  # Workers may be powered off during this one-time management-plane migration.
+  # Worker reachability is independent of this management-plane image upgrade.
   # Preserve their API objects without opening an SSH/runtime dependency on them.
   kubectl get nodes -o json | jq -cS '
     [.items[]|[.metadata.name,.metadata.uid,.metadata.labels,.spec.podCIDR,
@@ -426,7 +423,7 @@ rollback() {
   esac
   "${h[@]}" rollback "$release" "$revision" --wait --timeout 12m || return 1
   workloads "$repo@$previous_digest" && active_crons "$repo@$previous_digest" && public_health || return 1
-  management_probe old > "$work/restored-probe.txt" && cmp -s "$work/pre-probe.txt" "$work/restored-probe.txt" || return 1
+  management_probe target > "$work/restored-probe.txt" && cmp -s "$work/pre-probe.txt" "$work/restored-probe.txt" || return 1
   snapshot > "$work/restored.json" && cmp -s "$work/protected.json" "$work/restored.json"
 }
 cleanup() {
@@ -453,6 +450,8 @@ jq -e '.cluster.id=="lab" and .verifyMode=="full" and .lab.lifecycleDependencies
        .infra.adminBeInternalUrl=="http://192.168.1.199:30083"' "$work/values.json" >/dev/null
 tag=$(jq -er .image.tag "$work/values.json")
 digest=$(jq -er .image.digest "$work/values.json")
+[[ $tag =~ ^[0-9a-f]{40}$ && $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+previous_digest=$digest
 [[ $(svc_selector) == "$selector" ]]
 workloads "$repo@$digest"
 active_crons "$repo@$digest"
@@ -462,30 +461,19 @@ if [[ $tag == "$SOURCE_SHA" && $digest == "$IMAGE_DIGEST" ]]; then
   echo '[ERROR] Inspect the live release with the read-only probe before any further action.' >&2
   exit 1
 fi
-[[ $tag == "$previous_source" && $digest == "$previous_digest" ]]
-jq -e --argjson workers "$old_workers" --argjson directory "$old_directory" '
+jq -e --argjson workers "$target_workers" --argjson directory "$target_directory" '
   .cluster.ssh.nodes==$workers and .cluster.adSsh.nodes==$directory and
-  .krb5.kdcHosts==["100.100.100.102"] and .krb5.adminServer=="100.100.100.102" and
-  .phase7b.excludedNodes==["lab5","lab10"]' "$work/values.json" >/dev/null
-git -C proposed merge-base --is-ancestor "$tag" "$SOURCE_SHA"
-mkdir "$work/previous"
-git -C proposed archive "$tag" config-server/Chart | tar -x -C "$work/previous"
+  .krb5.kdcHosts==["192.168.1.197"] and .krb5.adminServer=="192.168.1.197" and
+  .phase7b.excludedNodes==[]' "$work/values.json" >/dev/null
 cp -a "$oldchart" "$work/gate-chart"
 cp -a "$newchart" "$work/closed-chart"
 for chart in "$work/gate-chart" "$work/closed-chart"; do
   sed -i '/^  selector:$/a\    provi.dgu.ac.kr/upgrade-gate: closed' "$chart/templates/service.yaml"
 done
 sed -i 's/^  replicas: 1$/  replicas: 0/' "$work/gate-chart/templates/deployment.yaml"
-jq --arg tag "$SOURCE_SHA" --arg digest "$IMAGE_DIGEST" --arg source "$source_mount" \
-  --argjson workers "$target_workers" --argjson directory "$target_directory" '
+jq --arg tag "$SOURCE_SHA" --arg digest "$IMAGE_DIGEST" '
   .image.tag=$tag |
-  .image.digest=$digest |
-  .nfs.homeMountSource=$source |
-  .cluster.ssh.nodes=$workers |
-  .cluster.adSsh.nodes=$directory |
-  .krb5.kdcHosts=["192.168.1.197"] |
-  .krb5.adminServer="192.168.1.197" |
-  .phase7b.excludedNodes=[]' "$work/values.json" > "$work/target-values.json"
+  .image.digest=$digest' "$work/values.json" > "$work/target-values.json"
 canary=(--set api.canaryOnly=true --set cronjobs.gpuCheck.enabled=false --set cronjobs.krb5Reconcile.enabled=false
         --set cronjobs.gpuCheck.suspend=true --set cronjobs.krb5Reconcile.suspend=true)
 render() { local name=$1 chart=$2 values=$3; shift 3; "${h[@]}" template "$release" "$chart" -f "$values" "$@" | normalize > "$work/$name.json"; }
@@ -495,11 +483,12 @@ render gate "$work/gate-chart" "$work/values.json"
 render target "$newchart" "$work/target-values.json"
 render canary "$work/closed-chart" "$work/target-values.json" "${canary[@]}"
 render ready "$work/closed-chart" "$work/target-values.json"
-python3 "$script/lab-active-manifests.py" "$work" "$repo@$digest" "$repo@$IMAGE_DIGEST" "$source_mount"
+python3 "$script/lab-active-manifests.py" \
+  "$work" "$repo@$digest" "$repo@$IMAGE_DIGEST" "$source_mount" steady
 snapshot > "$work/protected.json"
-management_probe old > "$work/pre-probe.txt"
+management_probe target > "$work/pre-probe.txt"
 grep -Fxq 'PHASE7B_MANAGEMENT_PROBE=success' "$work/pre-probe.txt"
-ad_kdc_semantic_probe old > "$work/pre-semantic-probe.txt"
+ad_kdc_semantic_probe target > "$work/pre-semantic-probe.txt"
 grep -Fxq 'PHASE7B_AD_KDC_SEMANTIC_PROBE=success' "$work/pre-semantic-probe.txt"
 kubectl auth can-i delete cronjobs -n "$ns" --quiet
 idle

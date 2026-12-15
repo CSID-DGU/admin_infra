@@ -195,6 +195,7 @@ jobs:
           if [[ "$ACTION" == active-upgrade ]]; then
             test "$(git -C workflow-source rev-parse HEAD)" = "$GITHUB_SHA"
             test "$IMAGE_TAG" = "$SOURCE_SHA"
+            bash workflow-source/.github/scripts/upgrade-active-lab-config.sh --plan
             exec bash workflow-source/.github/scripts/upgrade-active-lab-config.sh --apply
           fi
           args=(--target lab --action "$ACTION")

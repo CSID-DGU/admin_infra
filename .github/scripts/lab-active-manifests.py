@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bound the one-time LAB release delta, including each intermediate Helm revision."""
+"""Bound LAB release deltas, including each intermediate Helm revision."""
 import copy
 import json
 import re
@@ -181,5 +181,54 @@ def validate(work, old_image, image, source):
     check(expected == target, "unreviewed change in final release")
 
 
+def validate_steady(work, old_image, image, source):
+    """Allow an ACTIVE upgrade to change only the pinned application image."""
+    def read(name):
+        return indexed(json.loads((work / (name + ".json")).read_text()))
+
+    old_values = json.loads((work / "values.json").read_text())
+    target_values = json.loads((work / "target-values.json").read_text())
+    check(old_values["nfs"]["homeMountSource"] == source,
+          "active home mount source changed")
+    expected_values = copy.deepcopy(old_values)
+    check(re.fullmatch(r"[0-9a-f]{40}", target_values["image"]["tag"]),
+          "target image tag is invalid")
+    check(re.fullmatch(r"sha256:[0-9a-f]{64}", target_values["image"]["digest"]),
+          "target image digest is invalid")
+    expected_values["image"]["tag"] = target_values["image"]["tag"]
+    expected_values["image"]["digest"] = target_values["image"]["digest"]
+    check(expected_values == target_values,
+          "steady target values contain a non-image change")
+
+    old, target = read("old"), read("target")
+    check(old == read("stored"),
+          "stored release differs from the target chart rendered with live values")
+    check(old.keys() == target.keys(), "steady resource set changed")
+    check(gated(old, stop_api=True) == read("gate"),
+          "unexpected steady admission/drain changes")
+    check(gated(target) == read("ready"),
+          "unexpected steady gated active revision")
+    validate_canary(target, read("canary"), target_values)
+
+    expected = copy.deepcopy(old)
+    for key in (API, CONTROLLER, *CRONS):
+        current = container(expected[key])
+        candidate = container(target[key])
+        check(current["image"] == old_image and candidate["image"] == image,
+              "unexpected steady workload image")
+        current_env = environment(current)
+        candidate_env = environment(candidate)
+        check(current_env["IMAGE_HELPER_IMAGE"]["value"] == old_image,
+              "unexpected steady helper image")
+        current["image"] = image
+        current_env["IMAGE_HELPER_IMAGE"]["value"] = image
+        current["env"] = candidate["env"]
+        check(current_env == candidate_env,
+              "steady workload environment changed beyond the helper image")
+    check(expected == target,
+          "steady release contains a non-image manifest change")
+
+
 if __name__ == "__main__":
-    validate(Path(sys.argv[1]), *sys.argv[2:5])
+    validator = validate_steady if len(sys.argv) == 6 and sys.argv[5] == "steady" else validate
+    validator(Path(sys.argv[1]), *sys.argv[2:5])
